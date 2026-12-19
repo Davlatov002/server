@@ -9,7 +9,8 @@ Firmware (JP2.22.6.26, Rtu.Api) IL kodidan aniqlangan:
         8880 -> update (dasturiy yangilanish)
   - GET  /task/time/{addr}       -> 7 bayt MxSerializer DateTime
   - GET  /task/dev/count/{addr}  -> 1 bayt: sarfo'lchagichlar soni
-  - GET  /task/dev/{n}/{addr}    -> n-sarfo'lchagich tavsifi (UniBinary)
+  - GET  /task/dev/{addr}/{n}    -> n-sarfo'lchagich tavsifi (28 bayt). DIQQAT: bu yerda
+    ADDR OLDIN, tartib raqami keyin (haqiqiy qurilma: ADDR=2 -> /task/dev/2/0, /task/dev/2/1 ...)
   - GET  /task/{addr}            -> navbatdagi vazifa (yo'q bo'lsa 404)
   - ApiResponse.IsOk == (StatusCode == 200). 404 xato hisoblanmaydi,
     modemni qayta ishga tushirmaydi.
@@ -161,7 +162,7 @@ DEVICES = [
 
 _RE_TIME = re.compile(r"^/task/time/(\d+)/?$")
 _RE_DEV_COUNT = re.compile(r"^/task/dev/count/(\d+)/?$")
-_RE_DEV = re.compile(r"^/task/dev/(\d+)/(\d+)/?$")
+_RE_DEV = re.compile(r"^/task/dev/(\d+)/(\d+)/?$")   # /task/dev/{ADDR}/{n}
 _RE_TASK = re.compile(r"^/task/(\d+)/?$")
 _RE_UPDATE = re.compile(r"^/update/")
 _RE_INSTANT = re.compile(r"^/instant/(\d+)/?$")
@@ -274,7 +275,7 @@ def build_response(request, body: bytes):
     elif method == "GET" and _RE_DEV_COUNT.match(path):
         response_body = bytes([len(DEVICES)])
     elif method == "GET" and _RE_DEV.match(path):
-        n = int(_RE_DEV.match(path).group(1))
+        n = int(_RE_DEV.match(path).group(2))   # 1-son ADDR, 2-son tartib raqami
         if 0 <= n < len(DEVICES):
             response_body = device_descriptor(DEVICES[n])
         else:

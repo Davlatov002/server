@@ -16,6 +16,7 @@
   a{color:#1b4a7a;text-decoration:none}
   .muted{color:#7a8694}
   .pill{background:#e8f2ec;color:#1c5c36;border-radius:10px;padding:1px 8px;font-size:12px}
+  .bad{background:#fbe9e7;color:#a8321e}
 </style>
 </head>
 <body>
@@ -24,7 +25,7 @@
   <table>
     <tr>
       <th>#</th><th>Vaqt</th><th>Metod</th><th>Yo'l</th>
-      <th>Hajm</th><th>IP</th><th>Content-Type</th><th>Auth</th>
+      <th>Hajm</th><th>Javob</th><th>IP</th><th>Content-Type</th><th>Auth</th>
     </tr>
     {% for r in requests %}
     <tr>
@@ -33,12 +34,13 @@
       <td>{{ r.method }}</td>
       <td><a href="/__viewer__/{{ r.pk }}/">{{ r.path }}</a></td>
       <td><span class="pill">{{ r.body_size }} B</span></td>
+      <td><span class="pill{% if r.response_status != 200 %} bad{% endif %}">{{ r.response_status }}</span></td>
       <td>{{ r.remote_addr }}</td>
       <td>{{ r.content_type }}</td>
       <td class="muted">{{ r.authorization|truncatechars:24 }}</td>
     </tr>
     {% empty %}
-    <tr><td colspan="8" class="muted">Hali so'rov kelmagan. Qurilma Host'ini shu serverga yo'naltiring.</td></tr>
+    <tr><td colspan="9" class="muted">Hali so'rov kelmagan. Qurilma Host'ini shu serverga yo'naltiring.</td></tr>
     {% endfor %}
   </table>
 </body>

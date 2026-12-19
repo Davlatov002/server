@@ -194,12 +194,13 @@ class DeviceProtocolTests(TempCapturesMixin, TestCase):
 
     def test_device_descriptor_is_28_bytes(self):
         import struct
-        resp = self._get("/task/dev/0/2")
+        # Haqiqiy qurilma (ADDR=2) 0-qurilmani shunday so'raydi: /task/dev/{ADDR}/{n}.
+        resp = self._get("/task/dev/2/0")
         self.assertEqual((resp.status_code, len(resp.content)), (200, 28))
         dev_id, dev_type, address, *_rest = struct.unpack("<iHHHHHiBBBBiBB", resp.content)
         d = protocol.DEVICES[0]
         self.assertEqual((dev_id, dev_type, address), (d["id"], d["type"], d["address"]))
-        self.assertEqual(self._get(f"/task/dev/{len(protocol.DEVICES)}/2").status_code, 404)
+        self.assertEqual(self._get(f"/task/dev/2/{len(protocol.DEVICES)}").status_code, 404)
 
     @staticmethod
     def _instant_body(reg2, reg3, fw="JP2.22.6.26", dev_id=1):
@@ -240,6 +241,12 @@ class DeviceProtocolTests(TempCapturesMixin, TestCase):
         self.assertEqual((resp.status_code, resp.content, resp["Content-Length"]), (200, b"", "0"))
         rec = RawRequest.objects.get(path="/archive/hap/2")
         self.assertEqual((rec.body_bytes, rec.response_status), (b"\x01\x02\x03", 200))
+
+    def test_dashboard_shows_response_status(self):
+        User.objects.create_user("admin", password="pw", is_staff=True)
+        self.client.login(username="admin", password="pw")
+        self.client.get("/task/2")
+        self.assertContains(self.client.get("/__viewer__/"), '<span class="pill bad">404</span>', html=False)
 
     def test_every_request_is_recorded_with_its_response(self):
         self.client.get("/task/time/2")

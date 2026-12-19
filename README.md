@@ -264,7 +264,7 @@ Testlar: `python manage.py test rtu`
 
 ## RS-485 qurilmalari (OWEN ПР200)
 `rtu/protocol.py` dagi `DEVICES` ro'yxati RTU'ga qaysi qurilmani so'rashni aytadi
-(`GET /task/dev/count/2`, `GET /task/dev/0/2` — 28 baytli tavsif). ПР200 `type: 255` (PS)
+(`GET /task/dev/count/2`, `GET /task/dev/2/0` — 28 baytli tavsif; yo'lda ADDR oldin, tartib raqami keyin). ПР200 `type: 255` (PS)
 sifatida beriladi: RTU Modbus RTU funksiya 03 bilan holding registr 0..5 ni o'qiydi va
 har 10 daqiqada `POST /instant/2` yuboradi.
 
