@@ -692,18 +692,8 @@ server {
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_read_timeout 120s;
 
-    # Admin va dashboard: https ishlagach https-redirect.inc ularni https ga o'tkazadi.
-    location ^~ /admin/ {
-        include __OWN_DIR__/*.inc;
-        proxy_pass $flowlink_upstream;
-    }
-
-    location ^~ /__viewer__/ {
-        include __OWN_DIR__/*.inc;
-        proxy_pass $flowlink_upstream;
-    }
-
-    # Qolgani (qurilma, Let's Encrypt tekshiruvi) oddiy HTTP da, redirect'siz.
+    # Hammasi oddiy HTTP da, redirect'siz: qurilma (2G modem TLS gapirmaydi), dashboard,
+    # Let's Encrypt tekshiruvi. https://__DOMAIN__ qo'shimcha, majburiy emas.
     location / {
         proxy_pass $flowlink_upstream;
     }
@@ -769,13 +759,6 @@ __HTTP2__
 NGINX
 }
 
-redirect_inc_text() {
-    render <<'NGINX'
-# flowlink.sh yozgan: https://__DOMAIN__ ishlagach admin va dashboard https ga o'tadi.
-return 301 https://__DOMAIN__$request_uri;
-NGINX
-}
-
 # Bizning papkamiz (https qismi va sertifikat). O'sha loyiha papkasi git'da bo'lishi
 # mumkin — ichidagi hamma narsa u yerda e'tiborsiz qoladi.
 make_own_dir() {
@@ -794,25 +777,24 @@ run_certbot() {
         "$CERTBOT_IMAGE" "$@"
 }
 
-# Sertifikat, https qismi va redirect bizning papkaga — biror narsa farq qilsa.
+# Sertifikat va https qismi bizning papkaga — biror narsa farq qilsa (eski versiyaning
+# https-redirect.inc fayli olib tashlanadi: 80-portda redirect yo'q).
 # Hech narsa o'zgarmasa 1 qaytaradi.
 install_https() {
-    local live="certbot/conf/live/$DOMAIN" https_new inc_new pairs=()
+    local live="certbot/conf/live/$DOMAIN" https_new pairs=()
     if ! cmp -s "$live/fullchain.pem" "$OWN_DIR/fullchain.pem" || ! cmp -s "$live/privkey.pem" "$OWN_DIR/privkey.pem"; then
         pairs+=("$OWN_DIR/fullchain.pem" "$live/fullchain.pem" "$OWN_DIR/privkey.pem" "$live/privkey.pem")
     fi
     https_new="$(mktemp)"
     https_conf_text > "$https_new"
     cmp -s "$https_new" "$OWN_DIR/https.conf" || pairs+=("$OWN_DIR/https.conf" "$https_new")
-    inc_new="$(mktemp)"
-    redirect_inc_text > "$inc_new"
-    cmp -s "$inc_new" "$OWN_DIR/https-redirect.inc" || pairs+=("$OWN_DIR/https-redirect.inc" "$inc_new")
+    [ ! -e "$OWN_DIR/https-redirect.inc" ] || pairs+=("$OWN_DIR/https-redirect.inc" -)
     if [ "${#pairs[@]}" -eq 0 ]; then
-        rm -f "$https_new" "$inc_new"
+        rm -f "$https_new"
         return 1
     fi
     replace_files "${pairs[@]}"
-    rm -f "$https_new" "$inc_new"
+    rm -f "$https_new"
 }
 
 # $1 = setup | renew | remove, $2 = domen (bo'sh bo'lsa .env dagi FLOWLINK_DOMAIN).
@@ -1004,7 +986,7 @@ CRON
  Admin:      https://$DOMAIN/admin/   (login va parol o'sha-o'sha)
  Qurilma (Rtu.Config.exe -> Host), istalgani:
    http://$pub:$port  yoki  http://$DOMAIN:$port   (to'g'ridan-to'g'ri FlowLink)
-   ${PORT80_IPS:+http://$pub  yoki  }http://$DOMAIN   (80-port, $PROXY orqali)
+   ${PORT80_IPS:+http://$pub  yoki  }http://$DOMAIN   (80-port, oddiy HTTP, redirect'siz)
 
  $PROXY da o'zgargani: $PROXY_NETWORK tarmog'i, $MAIN_CONF, $OWN_DIR/
  Sertifikat o'zi yangilanadi (cron). Hammasini qaytarish: $SELF domain-remove

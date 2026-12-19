@@ -182,8 +182,9 @@ Serverda 80/443 portlarni boshqa loyihaning **nginx konteyneri** egallagan bo'ls
   faylini va `flowlink/` papkasini (https qismi + sertifikat) qo'shadi. Uning boshqa
   fayllari, volume'lari, certbot'i va konteyneriga tegilmaydi;
 - 80-portda ikki nomni FlowLink'ga beradi: domenni va server IP sini (`http://62.169.27.66/...`
-  — qurilmaning Host maydoniga portsiz faqat IP yozilganda). Boshqa nomlar (`fimo.uz` va h.k.)
-  va Host'siz so'rovlar o'sha nginx'da avvalgidek qoladi. IP ni o'chirish: `.env` da
+  — qurilmaning Host maydoniga portsiz faqat IP yozilganda). Ikkalasi ham **oddiy HTTP,
+  redirect'siz** (qurilmaning 2G modemi TLS gapirmaydi); https qo'shimcha, majburiy emas.
+  Boshqa nomlar (`fimo.uz` va h.k.) va Host'siz so'rovlar o'sha nginx'da avvalgidek qoladi. IP ni o'chirish: `.env` da
   `FLOWLINK_PORT80_IP=off`, keyin `bash flowlink.sh up`;
 - har o'zgarishdan keyin `nginx -t` va o'sha nginx'dagi saytlar javobini tekshiradi:
   biror narsa o'zgarsa, hamma narsa avvalgi holatiga qaytariladi;
@@ -197,8 +198,12 @@ DNS tuzalgach `bash flowlink.sh up` ni qayta bajaring.
 Qurilma uchun manzillar (istalgani):
 - `http://SERVER_IP:18088` yoki `http://flowlink.fimo.uz:18088` — to'g'ridan-to'g'ri FlowLink,
   hamma sarlavhalar o'zgarmay saqlanadi (eng aniq yo'l);
-- `http://SERVER_IP` yoki `http://flowlink.fimo.uz` (80-port) — o'sha nginx orqali FlowLink'ga.
-  Bu yerda faqat `/admin/` va `/__viewer__/` https ga yo'naltiriladi, qolgani redirect'siz.
+- `http://SERVER_IP` yoki `http://flowlink.fimo.uz` (80-port) — o'sha nginx orqali FlowLink'ga,
+  oddiy HTTP, hech qanday redirect'siz.
+
+Brauzer `http://flowlink.fimo.uz` ni o'zi `https://` ga o'tkazadi: `fimo.uz` HSTS
+(`includeSubDomains; preload`) yuboradi va bu uning hamma subdomenlariga tegishli. Bu faqat
+brauzerda — qurilma HSTS bilmaydi. Brauzerda oddiy HTTP kerak bo'lsa: `http://SERVER_IP/__viewer__/`.
 
 Olib tashlash: `bash flowlink.sh domain-remove` (va kompyuterdagi `.env` da `FLOWLINK_DOMAIN=` ni bo'shating).
 
