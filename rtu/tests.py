@@ -192,15 +192,45 @@ class DeviceProtocolTests(TempCapturesMixin, TestCase):
         resp = self._get("/task/dev/count/2")
         self.assertEqual((resp.status_code, resp.content), (200, bytes([len(protocol.DEVICES)])))
 
-    def test_device_descriptor_is_28_bytes(self):
+    @staticmethod
+    def _firmware_from_bytes(buf, off=0):
+        """RTU.Controller.Core.Device::FromBytes (firmware IL) ning aynan takrori."""
         import struct
+        f = {}
+        f["id"], f["type"], f["address"], f["address_ex"], f["group"], f["group_ex"] = \
+            struct.unpack_from("<iHHHHH", buf, off)
+        f["baud"] = struct.unpack_from("<i", buf, off + 14)[0]
+        f["databits"], f["stopbits"], f["parity"], f["handshake"] = buf[off + 18:off + 22]
+        f["timeout_ms"] = struct.unpack_from("<i", buf, off + 22)[0]
+        n = buf[off + 26]
+        username = buf[off + 27:off + 27 + n].decode("utf-8") or None   # NETMF: bo'sh -> null
+        if username is None:
+            raise AttributeError("NullReferenceException: Username.Length (IL 0x00b5)")
+        k = 2 * len(username)
+        password = buf[off + 27 + k:off + 27 + k + buf[off + 26 + k]].decode("utf-8") or None
+        f["username"], f["password"] = username, password
+        return f
+
+    def test_device_descriptor_parses_like_firmware(self):
         # Haqiqiy qurilma (ADDR=2) 0-qurilmani shunday so'raydi: /task/dev/{ADDR}/{n}.
         resp = self._get("/task/dev/2/0")
-        self.assertEqual((resp.status_code, len(resp.content)), (200, 28))
-        dev_id, dev_type, address, *_rest = struct.unpack("<iHHHHHiBBBBiBB", resp.content)
+        self.assertEqual(resp.status_code, 200)
+        parsed = self._firmware_from_bytes(resp.content)
         d = protocol.DEVICES[0]
-        self.assertEqual((dev_id, dev_type, address), (d["id"], d["type"], d["address"]))
+        for key in ("id", "type", "address", "baud", "databits", "stopbits", "parity", "timeout_ms"):
+            self.assertEqual(parsed[key], d[key], key)
+        self.assertTrue(parsed["username"] and parsed["password"])
         self.assertEqual(self._get(f"/task/dev/2/{len(protocol.DEVICES)}").status_code, 404)
+
+    def test_descriptor_long_credentials_and_old_bug(self):
+        d = dict(protocol.DEVICES[0], username="admin", password="secret")
+        parsed = self._firmware_from_bytes(protocol.device_descriptor(d))
+        self.assertEqual((parsed["username"], parsed["password"]), ("admin", "secret"))
+        # Eski 28 baytli tavsif (login uzunligi 0) firmware'da yiqilardi — shu xato qaytmasin.
+        import struct
+        old = protocol.device_descriptor(protocol.DEVICES[0])[:26] + b"\0\0"
+        with self.assertRaises(AttributeError):
+            self._firmware_from_bytes(old)
 
     @staticmethod
     def _instant_body(reg2, reg3, fw="JP2.22.6.26", dev_id=1):

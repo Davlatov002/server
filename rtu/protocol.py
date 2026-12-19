@@ -157,6 +157,8 @@ DEVICES = [
         "parity": 0,        # 0 = None, 1 = Odd, 2 = Even
         "handshake": 0,
         "timeout_ms": 1000,
+        "username": "-",    # bo'sh bo'lmasin (firmware null satrda yiqiladi); PS turi ishlatmaydi
+        "password": "-",
     },
 ]
 
@@ -170,19 +172,36 @@ _RE_INSTANT = re.compile(r"^/instant/(\d+)/?$")
 
 def device_descriptor(d: dict) -> bytes:
     """
-    RTU.Controller.Core.Device.FromBytes formati (28 bayt):
+    RTU.Controller.Core.Device.FromBytes(buf, off) — firmware IL kodidan (JP2.22.6.26):
       0  Id        int32      4  Type      uint16    6  Address   uint16
       8  AddressEx uint16    10  Group     uint16   12  GroupEx   uint16
      14  Baudrate  int32     18  DataBits  u8       19  StopBits  u8
      20  Parity    u8        21  Handshake u8       22  ReadTimeout int32 (ms)
-     26  login uzunligi = 0 (login/parol yo'q), 27 zaxira 0
+     26  Username uzunligi L (bayt)   27.. Username (Encoding.UTF8.GetChars -> new string)
+     26 + 2*len(Username)  Password uzunligi   27 + 2*len(Username).. Password
+
+    MUHIM:
+      - Username va Password BO'SH BO'LMASIN: uzunlik 0 bo'lsa NETMF'da satr null bo'ladi
+        va FromBytes "Username.Length" da NullReferenceException beradi (IL 0x00b5).
+      - Password joyi firmware'da 2*len(Username) bilan hisoblanadi (UTF-8 da ASCII belgi
+        1 bayt bo'lsa ham) — shuning uchun Username dan keyin bo'sh joy to'ldiriladi.
     """
-    return struct.pack(
-        "<iHHHHHiBBBBiBB",
+    username = d.get("username") or "-"
+    password = d.get("password") or "-"
+    u = username.encode("ascii")
+    pw = password.encode("ascii")
+    if not (0 < len(u) <= 100 and 0 < len(pw) <= 255):
+        raise ValueError("username/password: 1..100 / 1..255 ASCII belgi")
+    head = struct.pack(
+        "<iHHHHHiBBBBi",
         d["id"], d["type"], d["address"], d["address_ex"], d["group"],
         d["group_ex"], d["baud"], d["databits"], d["stopbits"], d["parity"],
-        d["handshake"], d["timeout_ms"], 0, 0,
+        d["handshake"], d["timeout_ms"],
     )
+    out = bytearray(head + bytes([len(u)]) + u)
+    out += b"\0" * (26 + 2 * len(u) - len(out))   # Password uzunligi 26 + 2*len(Username) da
+    out += bytes([len(pw)]) + pw
+    return bytes(out)
 
 
 def decode_instant(body: bytes) -> dict:
