@@ -164,6 +164,54 @@ class ProtocolTests(TestCase):
         self.assertTrue(any(off == 2 and fmt == "<I" for off, _, fmt, _, _ in found))
 
 
+class DeviceProtocolTests(TempCapturesMixin, TestCase):
+    """Firmware (Rtu.Api) kutadigan javoblar: har birida Content-Length bo'lishi shart."""
+
+    def _get(self, path):
+        resp = self.client.get(path)
+        self.assertEqual(resp["Content-Length"], str(len(resp.content)), path)
+        return resp
+
+    def test_time_is_7_byte_mx_datetime(self):
+        import struct
+        from django.utils import timezone
+        resp = self._get("/task/time/2")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(resp.content), 7)
+        year, month, day, hour, minute, second = struct.unpack("<HBBBBB", resp.content)
+        now = timezone.localtime()
+        self.assertEqual((year, month, day), (now.year, now.month, now.day))
+        self.assertTrue(0 <= hour < 24 and 0 <= minute < 60 and 0 <= second < 60)
+
+    def test_mx_datetime_layout(self):
+        import datetime as dt
+        self.assertEqual(protocol.mx_datetime(dt.datetime(2026, 12, 20, 9, 5, 7)),
+                         bytes([0xEA, 0x07, 12, 20, 9, 5, 7]))
+
+    def test_device_count_is_one_byte(self):
+        resp = self._get("/task/dev/count/2")
+        self.assertEqual((resp.status_code, resp.content), (200, bytes([protocol.DEVICE_COUNT])))
+
+    def test_no_task_no_device_no_update_is_404(self):
+        for path in ("/task/2", "/task/dev/1/2", "/update/info/2"):
+            resp = self._get(path)
+            self.assertEqual((resp.status_code, resp.content), (404, b""), path)
+
+    def test_data_upload_is_recorded_and_acknowledged(self):
+        resp = self.client.post("/archive/hap/2", data=b"\x01\x02\x03",
+                                content_type="application/octet-stream")
+        self.assertEqual((resp.status_code, resp.content, resp["Content-Length"]), (200, b"", "0"))
+        rec = RawRequest.objects.get(path="/archive/hap/2")
+        self.assertEqual((rec.body_bytes, rec.response_status), (b"\x01\x02\x03", 200))
+
+    def test_every_request_is_recorded_with_its_response(self):
+        self.client.get("/task/time/2")
+        self.client.get("/task/2")
+        recs = {r.path: r for r in RawRequest.objects.all()}
+        self.assertEqual(len(bytes(recs["/task/time/2"].response_body)), 7)
+        self.assertEqual(recs["/task/2"].response_status, 404)
+
+
 class EnsureSuperuserTests(TestCase):
     def _run(self, **env):
         from io import StringIO

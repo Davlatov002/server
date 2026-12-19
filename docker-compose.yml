@@ -3,7 +3,8 @@
 # Boshqaruv:  ./flowlink.sh up | status | logs | manage | backup | down
 #
 # Boshqa loyihalarga xalaqit bermaslik uchun:
-#   - hostga FAQAT bitta port chiqariladi: FLOWLINK_PORT (.env, standart 18088);
+#   - hostga chiqariladigan portlar: FLOWLINK_PORT (.env, standart 18088) va qurilma
+#     firmware'idagi qattiq yozilgan 2052, 2082, 8880;
 #     gunicorn (8000) faqat ichki Docker tarmog'ida, tashqariga ochilmaydi;
 #   - loyiha nomi "flowlink": konteyner, tarmoq va volume nomlari
 #     flowlink-* / flowlink_* bo'ladi va boshqa stack'lar bilan to'qnashmaydi;
@@ -63,6 +64,12 @@ services:
     ports:
       # Qurilma + dashboard. Host porti .env dagi FLOWLINK_PORT.
       - "${FLOWLINK_PORT:-18088}:8080"
+      # Qurilma firmware'ida qattiq yozilgan portlar (konfigurator o'zgartira olmaydi):
+      # 2052 — vaqt va vazifalar (/task/...), 2082 — sarfo'lchagich ma'lumotlari,
+      # 8880 — dasturiy yangilanish. Uchalasi ham FlowLink'ga (nginx 8082).
+      - "2052:8082"
+      - "2082:8082"
+      - "8880:8082"
     networks:
       default: {}
       # Domen (bash flowlink.sh domain): 80/443 ni egallagan boshqa loyihaning nginx

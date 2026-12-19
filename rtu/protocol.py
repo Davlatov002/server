@@ -1,12 +1,23 @@
 """
 FlowLink protokolini ochishga yordam beradigan vositalar.
 
-Firmware tahlilidan ma'lum:
-  - Transport: HTTP yoki HTTPS, odatda POST.
-  - Tana: "MxSerializer" maxsus IKKILIK format (JSON emas).
-    Belgilar: DATATYPE_SERIALIZER_HEAD / STATE / DUPLICATE, BitPacked.
-  - Oqim: Handshake -> Ping -> arxiv/hodisa/avariya yuklash,
-    har biri vaqt belgisi (timestamp) bilan.
+Firmware (JP2.22.6.26, Rtu.Api) IL kodidan aniqlangan:
+  - URL: "http://" + Host + ":" + PORT + "/" + controller + "/" + yo'l + "/" + ADDR
+  - PORTLAR firmware ichida QATTIQ YOZILGAN (konfiguratordan o'zgarmaydi):
+        2052 -> task (time, dev/count, dev/N, vazifalar), instant (reboot)
+        2082 -> fm, ap, archive, alarm, fb, pro (sarfo'lchagich ma'lumotlari)
+        8880 -> update (dasturiy yangilanish)
+  - GET  /task/time/{addr}       -> 7 bayt MxSerializer DateTime
+  - GET  /task/dev/count/{addr}  -> 1 bayt: sarfo'lchagichlar soni
+  - GET  /task/dev/{n}/{addr}    -> n-sarfo'lchagich tavsifi (UniBinary)
+  - GET  /task/{addr}            -> navbatdagi vazifa (yo'q bo'lsa 404)
+  - ApiResponse.IsOk == (StatusCode == 200). 404 xato hisoblanmaydi,
+    modemni qayta ishga tushirmaydi.
+  - Javobda Content-Length SHART: qurilma bufer hajmini shundan oladi.
+    Content-Length bo'lmasa (chunked) -> istisno -> 10 marta ketma-ket
+    xatodan keyin firmware modemni qayta ishga tushiradi.
+  - Auth: javobdagi "Set-Cookie: .AspNetCore.Auth=..." saqlanadi va
+    keyingi so'rovlarda "Cookie" sifatida yuboriladi (majburiy emas).
 
 Bu modul kelgan xom baytni TAHLIL qiladi (hex, matn, ehtimoliy vaqt
 belgilari) va qurilmaga qaytariladigan javobni quradi.
@@ -14,6 +25,7 @@ belgilari) va qurilmaga qaytariladigan javobni quradi.
 from __future__ import annotations
 
 import datetime as _dt
+import re
 import struct
 from dataclasses import dataclass, field
 
@@ -113,45 +125,59 @@ def analyze(data: bytes) -> Analysis:
 # 2-qism: qurilmaga qaytariladigan javob
 # --------------------------------------------------------------------------
 #
-# DIQQAT — BU JOY ENG MUHIMI VA MOSLASH KERAK BO'LADI.
-#
-# Qurilma yuborgan ma'lumotni "muvaffaqiyatli" deb hisoblashi uchun
-# server MA'LUM bir javob qaytarishi kerak. Bu javobning aniq ko'rinishi
-# (status, sarlavhalar, tana) hozircha noma'lum — uni real trafikni
-# ko'rgach aniqlaymiz.
-#
-# Boshlang'ich strategiya: har doim 200 OK qaytarish + standart "Date"
-# sarlavhasi (qurilma vaqtni serverdan oladi — ToServerTimestamp).
-# Real so'rovlarni ko'rgach, bu funksiyani moslang.
-# --------------------------------------------------------------------------
+# Firmware'dan ochilgan javoblar (yuqoridagi hujjatga qarang). Noma'lum yo'llarga
+# 200 + bo'sh tana; yangi yo'l formati ochilsa, shu yerga qo'shing.
+# Qurilmaga ulangan sarfo'lchagichlar soni. 0 = hali hech narsa so'ramaydi.
+# Sarfo'lchagich tavsifi (GET /task/dev/{n}/{addr}) formati keyingi bosqichda
+# ochiladi; shu vaqtgacha 0 qoldiring.
+DEVICE_COUNT = 0
+
+_RE_TIME = re.compile(r"^/task/time/(\d+)/?$")
+_RE_DEV_COUNT = re.compile(r"^/task/dev/count/(\d+)/?$")
+_RE_DEV = re.compile(r"^/task/dev/(\d+)/(\d+)/?$")
+_RE_TASK = re.compile(r"^/task/(\d+)/?$")
+_RE_UPDATE = re.compile(r"^/update/")
+
+
+def mx_datetime(dt: _dt.datetime) -> bytes:
+    """
+    MxSerializer DateTime: 7 bayt.
+    Yil = UInt16 little-endian, keyin oy, kun, soat, daqiqa, soniya (1 baytdan).
+    """
+    return struct.pack(
+        "<HBBBBB", dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+
+
 def build_response(request, body: bytes):
     """
     (status_code, content_type, response_body: bytes, extra_headers: dict)
-    qaytaradi. Hozircha oddiy 200 OK.
+    qaytaradi. Content-Length doim qo'yiladi.
     """
+    from django.utils import timezone
+
+    path = request.path
+    method = request.method
     status = 200
     content_type = "application/octet-stream"
-    response_body = b""  # bo'sh tana
+    response_body = b""
 
-    # Qurilma vaqtni olishi mumkin bo'lgan standart sarlavha.
+    if method == "GET" and _RE_TIME.match(path):
+        # Mahalliy vaqt (settings.TIME_ZONE, Asia/Tashkent).
+        response_body = mx_datetime(timezone.localtime())
+    elif method == "GET" and _RE_DEV_COUNT.match(path):
+        response_body = bytes([DEVICE_COUNT])
+    elif method == "GET" and (_RE_DEV.match(path) or _RE_TASK.match(path)):
+        # Vazifa / tavsif yo'q. 404 xavfsiz: IsOk=False, modem restart bo'lmaydi.
+        status = 404
+    elif _RE_UPDATE.match(path):
+        # Yangilanish yo'q.
+        status = 404
+    # Qolgan hammasi (POST instant, fm, archive, alarm ...): 200 + bo'sh tana.
+
     now = _dt.datetime.now(_dt.timezone.utc)
     extra_headers = {
-        # Unix vaqt (ba'zi qurilmalar shuni kutadi — moslash mumkin).
+        "Content-Length": str(len(response_body)),
         "X-Server-Time": str(int(now.timestamp())),
     }
-
-    # --- MOSLASH UCHUN NAMUNALAR (real trafikdan keyin yoqing) ---
-    #
-    # 1) Agar handshake javobida token kutilsa:
-    #     response_body = b"OK"
-    #
-    # 2) Agar JSON kutilsa:
-    #     import json
-    #     content_type = "application/json"
-    #     response_body = json.dumps({"status": "ok",
-    #                                 "time": int(now.timestamp())}).encode()
-    #
-    # 3) Agar yuklangan ma'lumot vaqt belgisini qaytarishni talab qilsa
-    #    (HA/DA/MA arxivlari uchun), javobda shu timestamp'ni qaytaring.
-    #
     return status, content_type, response_body, extra_headers

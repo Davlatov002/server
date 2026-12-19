@@ -22,6 +22,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 
 DEFAULT_PORT=18088
 PORT_SCAN_LIMIT=100
+# Qurilma firmware'ida qattiq yozilgan portlar (docker-compose.yml dagi bilan bir xil):
+# 2052 — vaqt/vazifalar, 2082 — sarfo'lchagich ma'lumotlari, 8880 — yangilanish.
+DEVICE_PORTS="2052 2082 8880"
 CMD="${1:-help}"
 # Keyingi buyruqlarni ko'rsatish uchun: istalgan papkadan ishlaydigan to'liq yo'l.
 SELF="bash $(printf '%q' "$(pwd)/flowlink.sh")"
@@ -84,6 +87,12 @@ port_in_use() {
     ports="$(docker ps --format '{{.Ports}}' 2>/dev/null || true)"
     case "$ports" in *":$p->"*) return 0 ;; esac
     return 1
+}
+
+# Host porti FlowLink konteynerlariga tegishlimi.
+ours_publishes() {
+    docker ps --filter "label=com.docker.compose.project=flowlink" --format '{{.Ports}}' 2>/dev/null \
+        | grep -q ":$1->"
 }
 
 # FlowLink nginx konteyneri hozir egallab turgan host porti (bo'lmasa bo'sh).
@@ -235,7 +244,7 @@ relink_domain() {
 domain_ready() { [ -f "$DOMAIN_CRON" ] && [ -n "$(env_get FLOWLINK_DOMAIN)" ]; }
 
 summary() {
-    local port=$1 old_port=$2 ip admin_user admin_info domain_info="" device80=""
+    local port=$1 old_port=$2 ip admin_user admin_info domain_info=""
     ip="$(hostname -I 2>/dev/null | awk '{ print $1 }' || true)"
     ip="${ip:-SERVER_IP}"
     admin_user="$(env_get DJANGO_SUPERUSER_USERNAME)"
@@ -245,24 +254,22 @@ summary() {
     else
         admin_info="yaratish: $SELF manage createsuperuser"
     fi
-    local domain port80
+    local domain=""
     if domain_ready; then
         domain="$(env_get FLOWLINK_DOMAIN)"
         domain_info="
- Domen:       https://$domain/__viewer__/"
-        port80="$(port80_ip_list "$(domain_ipv4 "$domain")")"
-        port80="${port80%% *}"
-        device80="
-   80-port ham (Host maydoniga portsiz): ${port80:+http://$port80  yoki  }http://$domain"
+ Domen:       http://$domain/__viewer__/  (https ham ishlaydi)"
     fi
     cat <<EOF
 
 ==========================================================================
- FlowLink ishlayapti. Hostda faqat bitta port band qilindi: $port
+ FlowLink ishlayapti. Hostdagi portlari: $port (dashboard), ${DEVICE_PORTS// /, } (qurilma)
 
- Qurilma (Rtu.Config.exe -> Host):   http://$ip:$port$device80
-   Bulutli serverda bu ichki IP bo'lishi mumkin — serverning public IP sini
-   yozing. Provayder firewall'ida (security group) $port/tcp ni oching.
+ Qurilma (Rtu.Config.exe -> Host):   $ip${domain:+  yoki  $domain}
+   Faqat IP yoki domen — http:// va portsiz: firmware manzilni o'zi quradi
+   (http://HOST:2052/task/..., :2082, :8880). Bulutli serverda bu ichki IP
+   bo'lishi mumkin — public IP ni yozing. Provayder firewall'ida (security
+   group) $port, ${DEVICE_PORTS// /, }/tcp ochiq bo'lsin.
 
  Dashboard:   http://$ip:$port/__viewer__/$domain_info
  Admin:       $admin_info
@@ -335,6 +342,13 @@ cmd_up() {
     else
         echo "    port $port bo'sh"
     fi
+    local dp
+    for dp in $DEVICE_PORTS; do
+        if port_in_use "$dp" && ! ours_publishes "$dp"; then
+            die "Qurilma porti $dp boshqa dastur/loyiha tomonidan band (ko'rish: ss -ltnp | grep :$dp). Qurilma firmware'i faqat ${DEVICE_PORTS// /, } portlariga ulanadi — o'sha dasturni boshqa portga o'tkazing. FlowLink o'zgartirilmadi."
+        fi
+    done
+    echo "    qurilma portlari ${DEVICE_PORTS// /, } — bo'sh (yoki FlowLink'niki)"
 
     say "3/4  Image'larni yig'ish va konteynerlarni ishga tushirish"
     # Let's Encrypt tekshiruvi papkasi (nginx'ga mount qilinadi; domen bo'lmasa bo'sh turadi).
@@ -352,6 +366,10 @@ cmd_up() {
 
     say "4/4  Tekshiruv"
     wait_ready "$port"
+    for dp in $DEVICE_PORTS; do
+        http_ok "$dp" || die "Qurilma porti $dp javob bermadi: $SELF logs nginx"
+    done
+    echo "    qurilma portlari ${DEVICE_PORTS// /, }  ->  ok"
     relink_domain
     # Faqat FlowLink'ning eski (dangling) image'lari tozalanadi — boshqa loyihalarniki emas.
     docker image prune -f --filter "label=uz.flowlink.project=flowlink" >/dev/null 2>&1 || true
@@ -993,9 +1011,9 @@ CRON
 
  Dashboard:  https://$DOMAIN/__viewer__/
  Admin:      https://$DOMAIN/admin/   (login va parol o'sha-o'sha)
- Qurilma (Rtu.Config.exe -> Host), istalgani:
-   http://$pub:$port  yoki  http://$DOMAIN:$port   (to'g'ridan-to'g'ri FlowLink)
-   ${PORT80_IPS:+http://$pub  yoki  }http://$DOMAIN   (80-port, oddiy HTTP, redirect'siz)
+ Qurilma (Rtu.Config.exe -> Host):  $DOMAIN  yoki  $pub   (http:// va portsiz;
+   firmware o'zi :2052 / :2082 / :8880 ga ulanadi — ular to'g'ridan-to'g'ri FlowLink'da)
+ Brauzer: http://$DOMAIN/__viewer__/ (80-port, redirect'siz) yoki https://
 
  $PROXY da o'zgargani: $PROXY_NETWORK tarmog'i, $MAIN_CONF, $OWN_DIR/
  Sertifikat o'zi yangilanadi (cron). Hammasini qaytarish: $SELF domain-remove

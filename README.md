@@ -14,10 +14,11 @@ yuborishini ko'rish va protokolni ochish uchun mo'ljallangan.
 
 ## Arxitektura (Docker)
 ```
-Qurilma (GSM) ──HTTP──> SERVER_IP:18088 ──> [flowlink-nginx] ──> [flowlink-app: gunicorn + Django]
-                        (yagona port)        katta/chunked tanani     │
-                                             buferlaydi, qurilma IP   └─ volume "flowlink_data":
-                                             sini uzatadi                 db.sqlite3, captures/, logs/
+Qurilma (GSM) ──HTTP──> HOST:2052/2082/8880 ──> [flowlink-nginx] ──> [flowlink-app: gunicorn + Django]
+                        (firmware'da qattiq)   katta/chunked tanani     │
+Brauzer ──HTTP───> SERVER_IP:18088 ──────┘     buferlaydi, qurilma IP   │
+                                               sini uzatadi             └─ volume "flowlink_data":
+                                                                            db.sqlite3, captures/, logs/
 
 Brauzer ──HTTPS──> flowlink.fimo.uz:443 ──> [boshqa loyihaning nginx'i] ──flowlink_proxy──> flowlink-nginx:8081
                    (ixtiyoriy domen)         (80/443 o'shaniki)           (ichki Docker tarmog'i)
@@ -37,7 +38,8 @@ Brauzer ──HTTPS──> flowlink.fimo.uz:443 ──> [boshqa loyihaning nginx
 ## A. Serverga o'rnatish (Docker)
 
 ### Boshqa loyihalarga xalaqit bermaslik
-- Hostda **faqat bitta port** band qilinadi: `FLOWLINK_PORT` (standart **18088**).
+- Hostda band qilinadigan portlar: `FLOWLINK_PORT` (standart **18088**, dashboard) va qurilma
+  firmware'idagi qattiq yozilgan **2052, 2082, 8880** (band bo'lsa, `up` ishga tushirmasdan aytadi).
   80, 443, 8080, 8000, 3000, 5432 kabi ko'p ishlatiladigan portlarga tegilmaydi.
 - Birinchi o'rnatishda skript portni tekshiradi: 18088 band bo'lsa, keyingi
   bo'sh portni (18089, 18090, …) o'zi tanlab `.env` ga yozadi.
@@ -101,12 +103,20 @@ Birinchi marta 2–5 daqiqa ketadi (image'lar yuklanadi), keyingilari tezroq.
   `DJANGO_SUPERUSER_PASSWORD`.
 
 ### 4. Qurilmani serverga yo'naltirish
-`Rtu.Config.exe` da **Host** maydoniga:
+Firmware (`Rtu.Api`) manzilni o'zi quradi: `"http://" + Host + ":" + PORT + "/" + bo'lim + ...`,
+va **PORT kodda qattiq yozilgan** — konfiguratordagi "Port" ishlatilmaydi:
+
+| Port | Bo'lim | Misol |
+|---|---|---|
+| **2052** | vaqt, sarfo'lchagichlar ro'yxati, vazifalar | `/task/time/2`, `/task/dev/count/2`, `/task/2` |
+| **2082** | sarfo'lchagich ma'lumotlari | `/archive/...`, `/alarm/...`, `/fm/...` |
+| **8880** | dasturiy yangilanish | `/update/info/...` |
+
+`flowlink.sh up` uchala portni ham FlowLink'ga ochadi (band bo'lsa, ishga tushirmasdan aytadi).
+`Rtu.Config.exe` da **Host** maydoniga faqat IP yoki domen — `http://` va portsiz:
 ```
-http://SERVER_IP:18088
+flowlink.fimo.uz        (yoki SERVER_IP)
 ```
-Domen ulangan bo'lsa (pastda), portsiz ham bo'ladi — 80-portga ketadi:
-`http://SERVER_IP` yoki `http://flowlink.fimo.uz`.
 → **Save**. Qurilma so'rov yuborishi bilan dashboard'da paydo bo'ladi.
 Jonli kuzatish: `bash flowlink.sh logs`.
 
@@ -146,7 +156,7 @@ Baza va xom fayllar Docker volume'ida — saqlanib qoladi. Git ishlatsangiz: `gi
 ### Sozlamalar (`.env`)
 | O'zgaruvchi | Standart | Izoh |
 |---|---|---|
-| `FLOWLINK_PORT` | `18088` | Hostdagi yagona port (qurilma + dashboard) |
+| `FLOWLINK_PORT` | `18088` | Dashboard va admin porti (qurilma 2052/2082/8880 ga ulanadi) |
 | `DJANGO_SECRET_KEY` | (generatsiya) | Majburiy |
 | `DJANGO_DEBUG` | `0` | Serverda doim `0` |
 | `DJANGO_ALLOWED_HOSTS` | `*` | Cheklasangiz qurilma ishlatadigan IP/domenni qo'shing, aks holda so'rovlari 400 bilan rad etiladi |
@@ -196,11 +206,9 @@ Serverda 80/443 portlarni boshqa loyihaning **nginx konteyneri** egallagan bo'ls
 DNS hali tayyor bo'lmasa, `up` buni aytadi: FlowLink baribir `http://IP:PORT` da ishlaydi,
 DNS tuzalgach `bash flowlink.sh up` ni qayta bajaring.
 
-Qurilma uchun manzillar (istalgani):
-- `http://SERVER_IP:18088` yoki `http://flowlink.fimo.uz:18088` — to'g'ridan-to'g'ri FlowLink,
-  hamma sarlavhalar o'zgarmay saqlanadi (eng aniq yo'l);
-- `http://SERVER_IP` yoki `http://flowlink.fimo.uz` (80-port) — o'sha nginx orqali FlowLink'ga,
-  oddiy HTTP, hech qanday redirect'siz.
+Qurilma domen bilan ham 2052/2082/8880 ga to'g'ridan-to'g'ri FlowLink'ga ulanadi (80/443 dagi
+nginx orqali emas). 80-portdagi `http://flowlink.fimo.uz` va `http://SERVER_IP` — oddiy HTTP,
+redirect'siz (brauzer va boshqa HTTP mijozlar uchun).
 
 Brauzer `http://flowlink.fimo.uz` ni o'zi `https://` ga o'tkazadi: `fimo.uz` HSTS
 (`includeSubDomains; preload`) yuboradi va bu uning hamma subdomenlariga tegishli. Bu faqat
@@ -230,7 +238,7 @@ ishlamaydi — o'sha proxy'da domenni `http://127.0.0.1:18088` ga yo'naltiring v
 | `Port ... band` | `.env` da `FLOWLINK_PORT` ni skript taklif qilgan bo'sh portga o'zgartiring |
 | `Docker'ga ulanib bo'lmadi` | `sudo` bilan ishga tushiring |
 | `$'\r': command not found` | Windows qator oxirlari: `sed -i 's/\r$//' flowlink.sh` |
-| Qurilma ulanmayapti | Provayder firewall'ida port ochiqmi; `bash flowlink.sh logs nginx` da so'rov ko'rinyaptimi |
+| Qurilma ulanmayapti (10054) | 2052/2082/8880 ochiqmi: `ss -ltnp \| grep -E ':(2052\|2082\|8880)\b'`; qurilma urinayotganda `timeout 120 tcpdump -ni any 'tcp port 2052 or tcp port 2082 or tcp port 8880'`; `bash flowlink.sh logs nginx` |
 | 80-portdagi so'rov dashboard'da yo'q | O'sha nginx logida qurilma IP si bormi: `docker logs --tail 100 <nginx konteyneri>`; 301 bo'lsa, qurilma boshqa `Host` yuboryapti yoki umuman yubormayapti — `:18088` ni ishlating |
 
 ---
@@ -268,7 +276,7 @@ rtu/protocol.py  ->  build_response()
 ## Fayllar tarkibi
 ```
 flowlink.sh                     # Docker boshqaruvi (up/status/logs/manage/backup/down/domain)
-docker-compose.yml              # app + nginx, yagona port, volume, cheklovlar
+docker-compose.yml              # app + nginx, portlar (18088 + 2052/2082/8880), volume, cheklovlar
 Dockerfile                      # Django + gunicorn image
 docker/entrypoint.sh            # migratsiya, keyin gunicorn
 docker/nginx/                   # nginx image: 8080 (qurilma), 8081 (domen proxy'si uchun)
