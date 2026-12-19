@@ -84,6 +84,7 @@ class CaptureTests(TempCapturesMixin, TestCase):
         self.assertNotIn("X-Real-Ip", rec.headers)
         self.assertNotIn("X-Forwarded-Proto", rec.headers)
 
+    @override_settings(BEHIND_PROXY=False)
     def test_proxy_headers_kept_when_not_behind_proxy(self):
         self.client.post(
             "/data", data=b"1", content_type="application/octet-stream",
@@ -157,3 +158,30 @@ class ProtocolTests(TestCase):
         data = b"\xaa\xbb" + struct.pack("<I", 1_700_000_000) + b"\xcc"
         found = protocol.guess_timestamps(data)
         self.assertTrue(any(off == 2 and fmt == "<I" for off, _, fmt, _, _ in found))
+
+
+class EnsureSuperuserTests(TestCase):
+    def _run(self, **env):
+        from io import StringIO
+        from unittest import mock
+        from django.core.management import call_command
+        out = StringIO()
+        with mock.patch.dict("os.environ", env):
+            call_command("ensure_superuser", stdout=out)
+        return out.getvalue()
+
+    def test_creates_admin_once(self):
+        env = {"DJANGO_SUPERUSER_USERNAME": "admin", "DJANGO_SUPERUSER_PASSWORD": "pw-1"}
+        self.assertIn("yaratildi", self._run(**env))
+        user = User.objects.get(username="admin")
+        self.assertTrue(user.is_superuser and user.is_staff)
+        self.assertTrue(user.check_password("pw-1"))
+        # Ikkinchi marta: yangi foydalanuvchi yaratilmaydi, parol o'zgarmaydi.
+        env["DJANGO_SUPERUSER_PASSWORD"] = "pw-2"
+        self.assertIn("mavjud", self._run(**env))
+        self.assertEqual(User.objects.count(), 1)
+        self.assertTrue(User.objects.get(username="admin").check_password("pw-1"))
+
+    def test_skips_without_env(self):
+        self.assertIn("o'tkazib", self._run(DJANGO_SUPERUSER_USERNAME="", DJANGO_SUPERUSER_PASSWORD=""))
+        self.assertEqual(User.objects.count(), 0)

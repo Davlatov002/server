@@ -19,6 +19,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 DEFAULT_PORT=18088
 PORT_SCAN_LIMIT=100
 CMD="${1:-help}"
+# Keyingi buyruqlarni ko'rsatish uchun: istalgan papkadan ishlaydigan to'liq yo'l.
+SELF="bash $(printf '%q' "$(pwd)/flowlink.sh")"
+if [ -n "${SUDO_USER:-}" ]; then SELF="sudo $SELF"; fi
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nXATO: %s\n' "$*" >&2; exit 1; }
@@ -32,7 +35,7 @@ require_docker() {
     docker compose version >/dev/null 2>&1 \
         || die "Docker Compose v2 (\"docker compose\") topilmadi. Ubuntu: sudo apt install docker-compose-v2"
     docker info >/dev/null 2>&1 \
-        || die "Docker'ga ulanib bo'lmadi. sudo bilan ishga tushiring: sudo bash flowlink.sh $CMD"
+        || die "Docker'ga ulanib bo'lmadi. sudo bilan ishga tushiring: sudo bash $(printf '%q' "$(pwd)/flowlink.sh") $CMD"
 }
 
 # .env dan bitta qiymatni o'qish.
@@ -73,14 +76,29 @@ pick_free_port() {
     return 1
 }
 
+# Tasodifiy hex satr: $1 bayt (natija 2*$1 belgi).
+gen_token() { head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+
+# .env da KEY=VALUE ni almashtirish (bo'lmasa qo'shish).
+set_env() {
+    if grep -q "^$1=" .env; then
+        sed -i "s|^$1=.*|$1=$2|" .env
+    else
+        printf '%s=%s\n' "$1" "$2" >> .env
+    fi
+}
+
+# FlowLink bu serverda hali hech qachon ishga tushmaganmi (ma'lumot volume'i yo'q).
+is_first_install() { ! docker volume inspect flowlink_data >/dev/null 2>&1; }
+
 create_env() {
     [ -f .env.example ] || die ".env.example topilmadi"
-    local port secret
+    local port
     port="$(pick_free_port)" \
         || die "$DEFAULT_PORT-$((DEFAULT_PORT + PORT_SCAN_LIMIT)) oralig'ida bo'sh port yo'q. .env da FLOWLINK_PORT ni qo'lda yozing."
-    secret="$(head -c 48 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     sed -e "s|^FLOWLINK_PORT=.*|FLOWLINK_PORT=${port}|" \
-        -e "s|^DJANGO_SECRET_KEY=.*|DJANGO_SECRET_KEY=${secret}|" \
+        -e "s|^DJANGO_SECRET_KEY=.*|DJANGO_SECRET_KEY=$(gen_token 48)|" \
+        -e "s|^DJANGO_SUPERUSER_PASSWORD=$|DJANGO_SUPERUSER_PASSWORD=$(gen_token 12)|" \
         -e "s|^DJANGO_DEBUG=.*|DJANGO_DEBUG=0|" \
         -e "s|^DJANGO_BEHIND_PROXY=.*|DJANGO_BEHIND_PROXY=1|" \
         .env.example | tr -d '\r' > .env
@@ -88,7 +106,7 @@ create_env() {
     if [ "$port" != "$DEFAULT_PORT" ]; then
         echo "    $DEFAULT_PORT band — keyingi bo'sh port tanlandi: $port"
     fi
-    echo "    .env yaratildi: SECRET_KEY generatsiya qilindi, FLOWLINK_PORT=$port"
+    echo "    .env yaratildi: SECRET_KEY va admin paroli generatsiya qilindi, FLOWLINK_PORT=$port"
 }
 
 # http://127.0.0.1:PORT/__health__/ "ok" qaytaradimi.
@@ -121,9 +139,16 @@ wait_ready() {
 }
 
 summary() {
-    local port=$1 ip
+    local port=$1 old_port=$2 ip admin_user admin_info
     ip="$(hostname -I 2>/dev/null | awk '{ print $1 }' || true)"
     ip="${ip:-SERVER_IP}"
+    admin_user="$(env_get DJANGO_SUPERUSER_USERNAME)"
+    if [ -n "$admin_user" ] && [ -n "$(env_get DJANGO_SUPERUSER_PASSWORD)" ]; then
+        admin_info="login: $admin_user, parol: .env dagi DJANGO_SUPERUSER_PASSWORD
+              (ko'rish: grep SUPERUSER_PASSWORD $(printf '%q' "$(pwd)/.env"))"
+    else
+        admin_info="yaratish: $SELF manage createsuperuser"
+    fi
     cat <<EOF
 
 ==========================================================================
@@ -133,13 +158,20 @@ summary() {
    Bulutli serverda bu ichki IP bo'lishi mumkin — serverning public IP sini
    yozing. Provayder firewall'ida (security group) $port/tcp ni oching.
 
- Admin yaratish (bir marta):  sudo bash flowlink.sh manage createsuperuser
- Dashboard:                   http://$ip:$port/__viewer__/
- Admin:                       http://$ip:$port/admin/
- Loglar:                      sudo bash flowlink.sh logs
- Zaxira:                      sudo bash flowlink.sh backup
+ Dashboard:   http://$ip:$port/__viewer__/
+ Admin:       $admin_info
+ Loglar:      $SELF logs
+ Zaxira:      $SELF backup
 ==========================================================================
 EOF
+    if [ "$port" != "$old_port" ]; then
+        cat <<EOF
+
+ !!! DIQQAT: $old_port band edi, shuning uchun port $port ga o'zgartirildi.
+ !!! Kompyuteringizdagi .env faylida ham FLOWLINK_PORT=$port qiling —
+ !!! aks holda papkani qayta yuklaganda eski port qaytib qoladi.
+EOF
+    fi
 }
 
 cmd_up() {
@@ -152,8 +184,10 @@ cmd_up() {
     else
         create_env
     fi
+    # Maxfiy kalit va parol: faqat egasi o'qiy oladi (scp bilan yuklanganda 644 bo'lib qoladi).
+    chmod 600 .env
 
-    local port secret free hint
+    local port old_port secret free hint ours
     port="$(env_get FLOWLINK_PORT)"
     port="${port:-$DEFAULT_PORT}"
     case "$port" in '' | *[!0-9]*) die "FLOWLINK_PORT noto'g'ri: '$port'" ;; esac
@@ -170,13 +204,27 @@ cmd_up() {
     esac
 
     say "2/4  Port tekshiruvi: $port"
-    if [ "$(our_port)" = "$port" ]; then
+    old_port="$port"
+    ours="$(our_port)"
+    if [ "$ours" = "$port" ]; then
         echo "    port $port — FlowLink'ning o'zi ishlatyapti"
     elif port_in_use "$port"; then
         free="$(pick_free_port || true)"
-        hint=""
-        if [ -n "$free" ]; then hint=" (bo'sh port: $free)"; fi
-        die "Port $port boshqa dastur/loyiha tomonidan band. .env da FLOWLINK_PORT ni o'zgartiring$hint va qayta ishga tushiring."
+        if [ -z "$ours" ] && [ -n "$free" ] && is_first_install; then
+            # Birinchi o'rnatish: qurilma hali sozlanmagan — bo'sh portni o'zimiz tanlaymiz.
+            set_env FLOWLINK_PORT "$free"
+            port="$free"
+            echo "    port $old_port band — bo'sh port tanlandi va .env ga yozildi: $port"
+        else
+            # Qurilma eski portga sozlangan bo'lishi mumkin — o'zboshimchalik bilan o'zgartirmaymiz.
+            hint=""
+            if [ -n "$ours" ]; then
+                hint=" FlowLink hozir $ours portida ishlayapti: .env da FLOWLINK_PORT=$ours qiling."
+            elif [ -n "$free" ]; then
+                hint=" Bo'sh port: $free (.env da FLOWLINK_PORT=$free qiling, qurilma Host'ini ham yangilang)."
+            fi
+            die "Port $port boshqa dastur/loyiha tomonidan band.$hint Keyin qayta ishga tushiring."
+        fi
     else
         echo "    port $port bo'sh"
     fi
@@ -192,7 +240,7 @@ cmd_up() {
     wait_ready "$port"
     # Faqat FlowLink'ning eski (dangling) image'lari tozalanadi — boshqa loyihalarniki emas.
     docker image prune -f --filter "label=uz.flowlink.project=flowlink" >/dev/null 2>&1 || true
-    summary "$port"
+    summary "$port" "$old_port"
 }
 
 cmd_status() {
@@ -208,7 +256,7 @@ cmd_status() {
 
 cmd_manage() {
     require_docker
-    [ $# -gt 0 ] || die "Buyruq bering, masalan: sudo bash flowlink.sh manage createsuperuser"
+    [ $# -gt 0 ] || die "Buyruq bering, masalan: $SELF manage createsuperuser"
     if [ -t 0 ] && [ -t 1 ]; then
         compose exec app python manage.py "$@"
     else

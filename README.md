@@ -53,69 +53,85 @@ Qurilma (GSM) ──HTTP──> SERVER_IP:18088 ──> [flowlink-nginx] ──>
   https://docs.docker.com/engine/install/ (Ubuntu'da oddiyroq yo'l:
   `sudo apt install docker.io docker-compose-v2`).
 
+### Tayyor `.env`
+Loyiha papkasida **tayyor `.env`** bor: tasodifiy `SECRET_KEY`, port `18088`,
+admin login `admin` va tasodifiy parol (`DJANGO_SUPERUSER_PASSWORD`). Papka serverga
+shu holicha yuklanadi. Admin foydalanuvchi konteyner birinchi ishga tushganda
+**avtomatik** yaratiladi. `.env` GitHub'ga yuklanmaydi (`.gitignore`) va Docker
+image ichiga ham kirmaydi (`.dockerignore`).
+
 ### 1. Loyihani serverga yuklash
-Git orqali (tavsiya etiladi):
-```bash
-sudo git clone https://github.com/Davlatov002/server.git /opt/flowlink
-```
-yoki Windows'dan (PowerShell):
+Kompyuteringizdagi PowerShell'da:
 ```powershell
-scp -r C:\Users\User\Desktop\flowlink_server root@SERVER_IP:/opt/flowlink
+scp -r C:\Users\User\Desktop\flowlink_server root@SERVER_IP:/opt/
 ```
-> Lokal sinov uchun yaratilgan `.env` (DEBUG=1) bo'lsa, serverga yuklamang yoki
-> serverda o'chiring — skript serverda yangisini o'zi yaratadi.
+Natija: serverda `/opt/flowlink_server` (`.env` bilan birga).
+> Serverga root bilan kira olmasangiz: `scp -r C:\Users\User\Desktop\flowlink_server ubuntu@SERVER_IP:~/`
+> → serverda `~/flowlink_server` papkasi bo'ladi, quyidagi buyruqlarni `sudo` bilan bajaring.
+
+Git orqali ham bo'ladi (`git clone`), lekin `.env` GitHub'da yo'q — uni skript
+serverda o'zi yaratadi (yangi parol bilan, `grep SUPERUSER_PASSWORD .env` bilan ko'riladi).
 
 ### 2. Ishga tushirish
 ```bash
-cd /opt/flowlink
-sudo bash flowlink.sh up
+ssh root@SERVER_IP
+cd /opt/flowlink_server
+bash flowlink.sh up
 ```
 Skript:
-1. `.env` ni yaratadi: tasodifiy `SECRET_KEY`, bo'sh port.
-2. Portni tekshiradi.
-3. Image'larni yig'adi va konteynerlarni ishga tushiradi.
+1. `.env` ni tekshiradi (yo'q bo'lsa yaratadi).
+2. Portni tekshiradi. Birinchi o'rnatishda 18088 band bo'lsa, bo'sh portni o'zi tanlaydi.
+3. Image'larni yig'adi va konteynerlarni ishga tushiradi (admin avtomatik yaratiladi).
 4. `/__health__/` ni tekshiradi.
 5. Qurilma uchun manzilni chiqaradi.
 
-### 3. Admin foydalanuvchi (bir marta)
-```bash
-sudo bash flowlink.sh manage createsuperuser
-```
+Birinchi marta 2–5 daqiqa ketadi (image'lar yuklanadi), keyingilari tezroq.
+
+### 3. Portni ochish va kirish
+- Provayder panelida (firewall / security group) skript chiqargan portni **TCP** uchun oching.
+  Hostdagi `ufw` ga qoida kerak emas: Docker chiqarilgan portni o'zi ochadi.
+- Brauzerda: `http://SERVER_IP:18088/__health__/` → `ok`
+- Dashboard: `http://SERVER_IP:18088/__viewer__/` → login `admin`, parol — `.env` dagi
+  `DJANGO_SUPERUSER_PASSWORD`.
 
 ### 4. Qurilmani serverga yo'naltirish
-`Rtu.Config.exe` da **Host** maydoniga (port — skript chiqargan `FLOWLINK_PORT`):
+`Rtu.Config.exe` da **Host** maydoniga:
 ```
 http://SERVER_IP:18088
 ```
-→ **Save**. Bulutli provayderda (AWS, Hetzner, …) provayder firewall'ida shu portni
-(TCP) oching. Hostdagi `ufw` ga qo'shimcha qoida kerak emas: Docker chiqarilgan
-portni o'zi ochadi.
+→ **Save**. Qurilma so'rov yuborishi bilan dashboard'da paydo bo'ladi.
+Jonli kuzatish: `bash flowlink.sh logs`.
 
-### 5. Tekshirish
-```bash
-curl http://SERVER_IP:18088/__health__/                        # -> ok
-curl -X POST --data-binary 'test' http://SERVER_IP:18088/probe  # -> dashboard'da paydo bo'ladi
+### Kompyuterda oldindan sinash (ixtiyoriy, Docker Desktop)
+```powershell
+cd C:\Users\User\Desktop\flowlink_server
+docker compose up -d --build
 ```
-Dashboard: `http://SERVER_IP:18088/__viewer__/`
+Brauzerda `http://127.0.0.1:18088/__viewer__/` (login `admin`, parol `.env` da).
+To'xtatish: `docker compose down` (ma'lumotlarni ham o'chirish: `docker compose down -v`).
 
 ### Boshqaruv buyruqlari
+Loyiha papkasida bajariladi (root bo'lmasangiz, boshiga `sudo` qo'shing):
+
 | Buyruq | Vazifa |
 |---|---|
-| `sudo bash flowlink.sh up` | O'rnatish / yangilash (ma'lumotlar saqlanadi) |
-| `sudo bash flowlink.sh status` | Holat va port |
-| `sudo bash flowlink.sh logs` | Jonli loglar (`logs app` yoki `logs nginx`) |
-| `sudo bash flowlink.sh manage <buyruq>` | Django `manage.py` (masalan `createsuperuser`, `shell`) |
-| `sudo bash flowlink.sh backup` | Baza + xom fayllar → `./backups/` |
-| `sudo bash flowlink.sh restart` | Qayta ishga tushirish |
-| `sudo bash flowlink.sh down` | To'xtatish (ma'lumotlar volume'da qoladi) |
+| `bash flowlink.sh up` | O'rnatish / yangilash (ma'lumotlar saqlanadi) |
+| `bash flowlink.sh status` | Holat va port |
+| `bash flowlink.sh logs` | Jonli loglar (`logs app` yoki `logs nginx`) |
+| `bash flowlink.sh manage <buyruq>` | Django `manage.py` (masalan `createsuperuser`, `shell`) |
+| `bash flowlink.sh backup` | Baza + xom fayllar → `./backups/` |
+| `bash flowlink.sh restart` | Qayta ishga tushirish |
+| `bash flowlink.sh down` | To'xtatish (ma'lumotlar volume'da qoladi) |
 
 ### Kodni yangilash
-```bash
-cd /opt/flowlink
-sudo git pull            # scp ishlatgan bo'lsangiz: o'zgargan fayllarni o'z joyiga qayta yuklang
-sudo bash flowlink.sh up
+Papkani yana xuddi shu buyruq bilan yuklang (fayllar ustidan yoziladi), keyin `up`:
+```powershell
+scp -r C:\Users\User\Desktop\flowlink_server root@SERVER_IP:/opt/
 ```
-`.env`, baza va xom fayllar saqlanib qoladi. Port o'zgarmaydi.
+```bash
+cd /opt/flowlink_server && bash flowlink.sh up
+```
+Baza va xom fayllar Docker volume'ida — saqlanib qoladi. Git ishlatsangiz: `git pull` → `bash flowlink.sh up`.
 
 ### Sozlamalar (`.env`)
 | O'zgaruvchi | Standart | Izoh |
@@ -126,11 +142,13 @@ sudo bash flowlink.sh up
 | `DJANGO_ALLOWED_HOSTS` | `*` | Cheklasangiz qurilma ishlatadigan IP/domenni qo'shing, aks holda so'rovlari 400 bilan rad etiladi |
 | `DJANGO_HTTPS` | `0` | Admin HTTPS domen orqali ochilsa `1` |
 | `DJANGO_CSRF_TRUSTED_ORIGINS` | — | `https://domen` (HTTPS admin uchun) |
+| `DJANGO_SUPERUSER_USERNAME` | `admin` | Avtomatik yaratiladigan admin login |
+| `DJANGO_SUPERUSER_PASSWORD` | (generatsiya) | Admin paroli. Faqat birinchi yaratishda ishlatiladi; keyin parolni admin panelda yoki `bash flowlink.sh manage changepassword admin` bilan almashtiring |
 | `GUNICORN_WORKERS` | `3` | gunicorn worker soni |
 
-O'zgartirgach: `sudo bash flowlink.sh up`.
+O'zgartirgach: `bash flowlink.sh up`.
 
-**Portni o'zgartirish:** `.env` da `FLOWLINK_PORT=...` ni o'zgartiring → `sudo bash flowlink.sh up`
+**Portni o'zgartirish:** `.env` da `FLOWLINK_PORT=...` ni o'zgartiring → `bash flowlink.sh up`
 (skript yangi port bo'shligini tekshiradi). Keyin qurilma Host'ini ham yangilang.
 
 ### Domen + HTTPS (ixtiyoriy, faqat dashboard/admin uchun)
@@ -150,10 +168,10 @@ server {
 ```
 Keyin `sudo certbot --nginx -d flowlink.example.uz`. `.env` ga
 `DJANGO_HTTPS=1` va `DJANGO_CSRF_TRUSTED_ORIGINS=https://flowlink.example.uz`
-yozing → `sudo bash flowlink.sh up`.
+yozing → `bash flowlink.sh up`.
 
 ### Xizmat ko'rsatish
-- **Zaxira**: `sudo bash flowlink.sh backup` → `backups/db_*.sqlite3` va `backups/captures_*.tar.gz`.
+- **Zaxira**: `bash flowlink.sh backup` → `backups/db_*.sqlite3` va `backups/captures_*.tar.gz`.
 - **Xom fayllar**: dashboard'dagi so'rov sahifasida **.bin yuklab olish** havolasi bor.
 - **Disk**: har bir tana bazada ham, `captures/` da ham saqlanadi. 90 kundan eski fayllarni tozalash:
   ```bash
@@ -170,17 +188,18 @@ yozing → `sudo bash flowlink.sh up`.
 | `Port ... band` | `.env` da `FLOWLINK_PORT` ni skript taklif qilgan bo'sh portga o'zgartiring |
 | `Docker'ga ulanib bo'lmadi` | `sudo` bilan ishga tushiring |
 | `$'\r': command not found` | Windows qator oxirlari: `sed -i 's/\r$//' flowlink.sh` |
-| Qurilma ulanmayapti | Provayder firewall'ida port ochiqmi; `sudo bash flowlink.sh logs nginx` da so'rov ko'rinyaptimi |
+| Qurilma ulanmayapti | Provayder firewall'ida port ochiqmi; `bash flowlink.sh logs nginx` da so'rov ko'rinyaptimi |
 
 ---
 
 ## B. Lokal ishga tushirish (Docker'siz, sinov uchun)
 ```bash
 pip install -r requirements.txt
-copy .env.example .env          # Linux: cp .env.example .env
 ```
-`.env` da: `DJANGO_DEBUG=1`, `DJANGO_BEHIND_PROXY=0`. Keyin:
-```bash
+Tayyor `.env` server uchun (DEBUG=0). Lokal sinovda uni o'zgartirmang — PowerShell'da
+vaqtincha ustidan yozing (muhit o'zgaruvchilari `.env` dan ustun turadi):
+```powershell
+$env:DJANGO_DEBUG = "1"; $env:DJANGO_BEHIND_PROXY = "0"
 python manage.py migrate
 python manage.py createsuperuser
 python manage.py runserver 0.0.0.0:8080
@@ -198,7 +217,7 @@ ma'lumotni "muvaffaqiyatli yuborildi" deb hisoblashi uchun server FlowLink
 protokoli bo'yicha **to'g'ri javob** qaytarishi kerak (tana "MxSerializer"
 ikkilik formatida; avval Handshake kerak bo'lishi mumkin).
 
-Real so'rovlarni ko'rgach, javobni shu yerda moslang (keyin `sudo bash flowlink.sh up`):
+Real so'rovlarni ko'rgach, javobni shu yerda moslang (keyin `bash flowlink.sh up`):
 ```
 rtu/protocol.py  ->  build_response()
 ```
@@ -210,6 +229,7 @@ docker-compose.yml              # app + nginx, yagona port, volume, cheklovlar
 Dockerfile                      # Django + gunicorn image
 docker/entrypoint.sh            # migratsiya, keyin gunicorn
 docker/nginx/                   # nginx image va sozlamasi
+.env                            # TAYYOR sozlamalar (maxfiy, GitHub'ga yuklanmaydi)
 .env.example                    # sozlamalar namunasi
 gunicorn.conf.py                # gunicorn sozlamalari
 requirements.txt                # Django 5.2, gunicorn, whitenoise
@@ -220,6 +240,7 @@ rtu/views.py                    # capture + dashboard + yuklab olish + health
 rtu/models.py                   # RawRequest modeli
 rtu/protocol.py                 # tahlil (hex/matn/timestamp) + javob
 rtu/admin.py                    # admin ko'rinish
+rtu/management/commands/ensure_superuser.py  # admin'ni .env dan avtomatik yaratish
 rtu/tests.py                    # testlar
 rtu/templates/rtu/*.html        # dashboard va detail sahifalar
 ```

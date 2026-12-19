@@ -8,4 +8,6 @@ if [ ! -w "${FLOWLINK_DATA_DIR:-/data}" ]; then
 fi
 
 python manage.py migrate --noinput
+# .env dagi DJANGO_SUPERUSER_* dan admin (faqat hali yo'q bo'lsa).
+python manage.py ensure_superuser
 exec "$@"
