@@ -185,3 +185,35 @@ class EnsureSuperuserTests(TestCase):
     def test_skips_without_env(self):
         self.assertIn("o'tkazib", self._run(DJANGO_SUPERUSER_USERNAME="", DJANGO_SUPERUSER_PASSWORD=""))
         self.assertEqual(User.objects.count(), 0)
+
+
+@override_settings(STORAGES=PLAIN_STORAGES)
+class CookieIsolationTests(TestCase):
+    """Shu IP dagi boshqa Django loyihalarning cookie'lari login'ga xalaqit bermasin."""
+
+    def test_login_with_csrf_ignores_other_projects_cookies(self):
+        from django.test import Client
+        User.objects.create_superuser("admin", password="pw")
+        client = Client(enforce_csrf_checks=True)
+
+        resp = client.get("/admin/login/?next=/__viewer__/")
+        self.assertIn("flowlink_csrftoken", resp.cookies)
+        self.assertNotIn("csrftoken", resp.cookies)
+        token = resp.cookies["flowlink_csrftoken"].value
+
+        # Boshqa loyiha (masalan, shu IP ning 80-portidagi sayt) qo'ygan cookie'lar.
+        client.cookies["csrftoken"] = "x" * 32
+        client.cookies["sessionid"] = "other-project-session"
+
+        resp = client.post(
+            "/admin/login/?next=/__viewer__/",
+            {"csrfmiddlewaretoken": token, "username": "admin",
+             "password": "pw", "next": "/__viewer__/"},
+        )
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp["Location"], "/__viewer__/")
+        self.assertIn("flowlink_sessionid", resp.cookies)
+        self.assertNotIn("sessionid", resp.cookies)
+        self.assertEqual(client.get("/__viewer__/").status_code, 200)
+        # Boshqa loyihaning sessiya cookie'siga tegilmadi.
+        self.assertEqual(client.cookies["sessionid"].value, "other-project-session")

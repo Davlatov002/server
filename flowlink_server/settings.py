@@ -91,6 +91,15 @@ if BEHIND_PROXY:
 _HTTPS = env_bool("DJANGO_HTTPS", default=False)
 SESSION_COOKIE_SECURE = _HTTPS
 CSRF_COOKIE_SECURE = _HTTPS
+
+# Brauzer cookie'larni PORT bo'yicha ajratmaydi: shu IP dagi boshqa Django
+# loyihalar ham standart "csrftoken"/"sessionid" ishlatsa, ular bir-birini
+# almashtirib yuboradi -> "403 CSRF verification failed" va kutilmagan logout.
+# Shuning uchun FlowLink'ning o'z cookie nomlari (boshqa loyihalarga ham tegmaydi).
+SESSION_COOKIE_NAME = "flowlink_sessionid"
+CSRF_COOKIE_NAME = "flowlink_csrftoken"
+# Admin xabarlari umumiy "messages" cookie'da emas, sessiyada saqlanadi.
+MESSAGE_STORAGE = "django.contrib.messages.storage.session.SessionStorage"
 SECURE_CONTENT_TYPE_NOSNIFF = True
 X_FRAME_OPTIONS = "DENY"
 SILENCED_SYSTEM_CHECKS = [
