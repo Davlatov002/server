@@ -716,11 +716,11 @@ NGINX
     if [ -n "${PORT80_IPS:-}" ]; then
         cat <<'NGINX'
 
-# Qurilmaning Host maydoniga portsiz faqat IP yozilgan bo'lsa (http://IP, 80-port): shu IP
-# nomi bilan kelgan so'rovlar ham FlowLink'ga. Boshqa nomlar va Host'siz so'rovlar avvalgidek
-# shu nginx'ning standart serverida qoladi.
+# Qurilma uchun (80-port): Host maydonida faqat IP bo'lgan so'rovlar va Host sarlavhasiz
+# (HTTP/1.0) so'rovlar ham FlowLink'ga — '""' Host'siz so'rovni bildiradi. Boshqa nomlar
+# avvalgidek shu nginx'ning standart serverida qoladi.
 NGINX
-        http_server_text "$PORT80_IPS"
+        http_server_text "$PORT80_IPS${HOSTLESS:+ \"\"}"
     fi
     render <<'NGINX'
 
@@ -861,6 +861,7 @@ cmd_domain() {
         case "$local_ips" in *" $ip "*) match=1 ;; esac
     done
     PORT80_IPS=""
+    HOSTLESS=1   # IP bloki bo'lsa, unga Host'siz so'rovlar ham (server_name "")
     for ip in $(port80_ip_list "$ips"); do
         if name_taken "$ip"; then
             echo " DIQQAT: $ip $PROXY da boshqa sayt nomi sifatida sozlangan — 80-portdagi IP yo'naltirish unga qo'shilmadi." >&2
@@ -902,6 +903,14 @@ EOF
     else
         replace_files "$MAIN_CONF" "$main_new"
         echo "    yozildi, tekshirildi (nginx -t, saytlar javobi) va qayta yuklandi"
+    fi
+    # Host'siz so'rovlarni o'sha nginx'ning boshqa serveri allaqachon olsa (server_name yo'q
+    # blok), bizniki e'tiborsiz qolardi va nginx har safar ogohlantirardi — unda olib tashlanadi.
+    if [ -n "$HOSTLESS" ] && docker exec "$PROXY" nginx -t 2>&1 | grep -q 'conflicting server name "" on [^ ]*:80'; then
+        HOSTLESS=""
+        main_conf_text > "$main_new"
+        replace_files "$MAIN_CONF" "$main_new"
+        echo "    DIQQAT: Host'siz so'rovlarni $PROXY ning boshqa serveri oladi — ular FlowLink'ga yo'naltirilmadi"
     fi
     rm -f "$main_new"
 

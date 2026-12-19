@@ -184,7 +184,8 @@ Serverda 80/443 portlarni boshqa loyihaning **nginx konteyneri** egallagan bo'ls
 - 80-portda ikki nomni FlowLink'ga beradi: domenni va server IP sini (`http://62.169.27.66/...`
   — qurilmaning Host maydoniga portsiz faqat IP yozilganda). Ikkalasi ham **oddiy HTTP,
   redirect'siz** (qurilmaning 2G modemi TLS gapirmaydi); https qo'shimcha, majburiy emas.
-  Boshqa nomlar (`fimo.uz` va h.k.) va Host'siz so'rovlar o'sha nginx'da avvalgidek qoladi. IP ni o'chirish: `.env` da
+  Host sarlavhasiz (HTTP/1.0) so'rovlar ham FlowLink'ga boradi (`server_name ""`).
+  Boshqa nomlar (`fimo.uz` va h.k.) o'sha nginx'da avvalgidek qoladi. IP ni o'chirish: `.env` da
   `FLOWLINK_PORT80_IP=off`, keyin `bash flowlink.sh up`;
 - har o'zgarishdan keyin `nginx -t` va o'sha nginx'dagi saytlar javobini tekshiradi:
   biror narsa o'zgarsa, hamma narsa avvalgi holatiga qaytariladi;
