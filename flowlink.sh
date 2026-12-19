@@ -235,7 +235,7 @@ relink_domain() {
 domain_ready() { [ -f "$DOMAIN_CRON" ] && [ -n "$(env_get FLOWLINK_DOMAIN)" ]; }
 
 summary() {
-    local port=$1 old_port=$2 ip admin_user admin_info domain_info=""
+    local port=$1 old_port=$2 ip admin_user admin_info domain_info="" device80=""
     ip="$(hostname -I 2>/dev/null | awk '{ print $1 }' || true)"
     ip="${ip:-SERVER_IP}"
     admin_user="$(env_get DJANGO_SUPERUSER_USERNAME)"
@@ -245,16 +245,22 @@ summary() {
     else
         admin_info="yaratish: $SELF manage createsuperuser"
     fi
+    local domain port80
     if domain_ready; then
+        domain="$(env_get FLOWLINK_DOMAIN)"
         domain_info="
- Domen:       https://$(env_get FLOWLINK_DOMAIN)/__viewer__/"
+ Domen:       https://$domain/__viewer__/"
+        port80="$(port80_ip_list "$(domain_ipv4 "$domain")")"
+        port80="${port80%% *}"
+        device80="
+   80-port ham (Host maydoniga portsiz): ${port80:+http://$port80  yoki  }http://$domain"
     fi
     cat <<EOF
 
 ==========================================================================
  FlowLink ishlayapti. Hostda faqat bitta port band qilindi: $port
 
- Qurilma (Rtu.Config.exe -> Host):   http://$ip:$port
+ Qurilma (Rtu.Config.exe -> Host):   http://$ip:$port$device80
    Bulutli serverda bu ichki IP bo'lishi mumkin — serverning public IP sini
    yozing. Provayder firewall'ida (security group) $port/tcp ni oching.
 
@@ -499,9 +505,9 @@ detect_proxy_layout() {
     fi
 }
 
-# nginx -T: DOMAIN FlowLink'niki bo'lmagan server_name da bormi.
+# nginx -T: nom ($1, standart DOMAIN) FlowLink'niki bo'lmagan server_name da bormi.
 name_taken() {
-    awk -v d="$DOMAIN" -v ours="$READ_DIR/$CONF_NAME" -v own="$OWN_DIR_IN_NGINX/" '
+    awk -v d="${1:-$DOMAIN}" -v ours="$READ_DIR/$CONF_NAME" -v own="$OWN_DIR_IN_NGINX/" '
         /^# configuration file / { f = $4; sub(/:$/, "", f); next }
         $1 == "server_name" && f != ours && index(f, own) != 1 {
             for (i = 2; i <= NF; i++) {
@@ -513,10 +519,12 @@ name_taken() {
         END { exit !found }' <<< "$PROXY_CONFIG"
 }
 
-# nginx -T: o'sha nginx'dagi saytlar nomlari (biznikisiz, "_", localhost va wildcard'larsiz), 8 tagacha.
+# nginx -T: o'sha nginx'dagi saytlar nomlari (FlowLink fayllaridagilarsiz, "_", localhost va
+# wildcard'larsiz), 8 tagacha.
 site_names() {
-    awk -v d="$DOMAIN" '
-        $1 == "server_name" {
+    awk -v d="$DOMAIN" -v ours="$READ_DIR/$CONF_NAME" -v own="$OWN_DIR_IN_NGINX/" '
+        /^# configuration file / { f = $4; sub(/:$/, "", f); next }
+        $1 == "server_name" && f != ours && index(f, own) != 1 {
             for (i = 2; i <= NF; i++) {
                 t = $i; stop = (t ~ /;/); sub(/;.*/, "", t)
                 if (t != d && t != "localhost" && t ~ /^[A-Za-z0-9.-]+\.[A-Za-z0-9-]+$/ && !seen[t]++) {
@@ -526,6 +534,35 @@ site_names() {
                 if (stop) break
             }
         }' <<< "$PROXY_CONFIG"
+}
+
+domain_ipv4() {   # $1 = domen -> uning IPv4 manzillari (bo'sh joy bilan)
+    # ahostsv4 — glibc (Ubuntu/Debian); boshqa tizimlarda oddiy "hosts" (IPv6 manzillarsiz).
+    { getent ahostsv4 "$1" 2>/dev/null || getent hosts "$1" 2>/dev/null || true; } \
+        | awk '$1 !~ /:/ { print $1 }' | sort -u | tr '\n' ' ' | sed 's/ *$//'
+}
+
+# 80-portga "Host: IP" bilan kelgan so'rovlar ham FlowLink'ga (Rtu.Config.exe da Host maydoniga
+# portsiz faqat IP yozilganda). .env FLOWLINK_PORT80_IP: bo'sh = domenning IPv4 lari,
+# off = o'chirilgan, yoki IP lar ro'yxati.
+port80_ip_list() {   # $1 = domenning IP lari -> tanlangan IPv4 lar
+    local want ip out=""
+    local -a list=()
+    want="$(env_get FLOWLINK_PORT80_IP)"
+    case "$want" in
+        off|OFF|Off|no|0) return 0 ;;
+        "") want="$1" ;;
+    esac
+    read -r -a list <<< "${want//,/ }"
+    for ip in ${list[@]+"${list[@]}"}; do
+        if ! [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            echo " DIQQAT: FLOWLINK_PORT80_IP dagi \"$ip\" IPv4 manzil emas — o'tkazib yuborildi." >&2
+            continue
+        fi
+        case "$ip" in 127.*|0.*) continue ;; esac
+        case " $out " in *" $ip "*) ;; *) out="${out:+$out }$ip" ;; esac
+    done
+    printf '%s' "$out"
 }
 
 http_code() {   # $1 = URL, $2 = host:port (127.0.0.1 ga)
@@ -636,19 +673,12 @@ render() {   # stdin -> stdout, o'rinbosarlar to'ldiriladi
         -e "s|__UPSTREAM__|$PROXY_UPSTREAM|g" -e "s|^__HTTP2__$|$HTTP2_LINE|"
 }
 
-# Asosiy fayl: 80-port (qurilma, Let's Encrypt tekshiruvi, admin) va https qismining include'i.
-main_conf_text() {
-    render <<'NGINX'
-# FlowLink (__DOMAIN__) — FlowLink loyihasining flowlink.sh skripti yozgan (u qayta yozishi
-# mumkin); "bash flowlink.sh domain-remove" olib tashlaydi. FlowLink o'z Docker
-# konteynerlarida ishlaydi; bu nginx faqat uning domenini __UPSTREAM__ ga
-# (Docker tarmog'i flowlink_proxy orqali) uzatadi.
-# Bu fayl nginx ishga tushishiga to'sqinlik qilmaydi: nom so'rov vaqtida aniqlanadi,
-# https qismi esa wildcard include bilan o'qiladi (papka bo'sh yoki yo'q bo'lsa ham bo'ladi).
-
+# 80-port server bloki (qurilma, Let's Encrypt tekshiruvi, admin); $1 = server_name qiymati.
+http_server_text() {
+    render <<'NGINX' | sed "s|__NAMES__|$1|g"
 server {
     listen 80;
-    server_name __DOMAIN__;
+    server_name __NAMES__;
 
     resolver 127.0.0.11 valid=10s ipv6=off;
     set $flowlink_upstream __UPSTREAM__;
@@ -678,6 +708,31 @@ server {
         proxy_pass $flowlink_upstream;
     }
 }
+NGINX
+}
+
+# Asosiy fayl: domenning (va PORT80_IPS bo'lsa, IP ning) 80-port bloki va https qismining include'i.
+main_conf_text() {
+    render <<'NGINX'
+# FlowLink (__DOMAIN__) — FlowLink loyihasining flowlink.sh skripti yozgan (u qayta yozishi
+# mumkin); "bash flowlink.sh domain-remove" olib tashlaydi. FlowLink o'z Docker
+# konteynerlarida ishlaydi; bu nginx faqat uning domenini (va 80-portda "Host: server IP"
+# so'rovlarini) __UPSTREAM__ ga (Docker tarmog'i flowlink_proxy orqali) uzatadi.
+# Bu fayl nginx ishga tushishiga to'sqinlik qilmaydi: nom so'rov vaqtida aniqlanadi,
+# https qismi esa wildcard include bilan o'qiladi (papka bo'sh yoki yo'q bo'lsa ham bo'ladi).
+NGINX
+    echo
+    http_server_text "$DOMAIN"
+    if [ -n "${PORT80_IPS:-}" ]; then
+        cat <<'NGINX'
+
+# Qurilmaning Host maydoniga portsiz faqat IP yozilgan bo'lsa (http://IP, 80-port): shu IP
+# nomi bilan kelgan so'rovlar ham FlowLink'ga. Boshqa nomlar va Host'siz so'rovlar avvalgidek
+# shu nginx'ning standart serverida qoladi.
+NGINX
+        http_server_text "$PORT80_IPS"
+    fi
+    render <<'NGINX'
 
 # https: sertifikat olingach yoziladi, uning yonida.
 include __OWN_DIR__/*.conf;
@@ -782,7 +837,10 @@ domain_prepare() {
     docker exec "$PROXY" nginx -v >/dev/null 2>&1 \
         || die "'$PROXY' nginx konteyneri emas. Domenni o'sha proxy'ning o'zida FlowLink portiga yo'naltiring (README: Domen)."
     detect_proxy_layout
-    PROXY_CONFIG="$(docker exec "$PROXY" nginx -T 2>/dev/null || true)"
+    if ! PROXY_CONFIG="$(docker exec "$PROXY" nginx -T 2>/dev/null)"; then
+        docker exec "$PROXY" nginx -t >&2 || true
+        die "$PROXY dagi nginx sozlamasida hozirning o'zida xato bor (yuqorida) — avval o'sha loyihada tuzatilsin. Hech narsa o'zgartirilmadi."
+    fi
     grep -Fq "include $READ_DIR/*.conf" <<< "$PROXY_CONFIG" \
         || die "$PROXY dagi nginx $READ_DIR/*.conf ni o'qimaydi. Hech narsa o'zgartirilmadi."
 
@@ -802,7 +860,7 @@ cmd_domain() {
     [ -d /etc/cron.d ] || die "Serverda cron yo'q (sertifikatni yangilash uchun kerak): apt-get install -y cron"
     case "$(pwd)" in *[%\"\\]*) die "Loyiha papkasi yo'lida % \" yoki \\ bo'lmasin (cron uchun): $(pwd)" ;; esac
 
-    local port gw ips local_ips server_ip ip match="" main_new probe email attempt body
+    local port gw ips local_ips server_ip ip match="" main_new probe email attempt body pub port80_info
     local -a account=()
     port="$(our_port)"
     { [ -n "$port" ] && http_ok "$port"; } || die "FlowLink ishlamayapti. Avval: $SELF up"
@@ -813,17 +871,31 @@ cmd_domain() {
         die "$DOMAIN $PROXY da boshqa sayt sifatida allaqachon sozlangan — yangi subdomen tanlang. Hech narsa o'zgartirilmadi."
     fi
 
-    ips="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{ print $1 }' | sort -u | tr '\n' ' ' || true)"
+    ips="$(domain_ipv4 "$DOMAIN")"
     local_ips=" $(hostname -I 2>/dev/null || true) "
     server_ip="$(printf '%s' "$local_ips" | awk '{ print $1 }')"
     [ -n "${ips// /}" ] || die "$DOMAIN DNS da hali yo'q. Domen panelida A yozuvi qo'shing: ${DOMAIN%%.*} -> ${server_ip:-SERVER_IP}; 5-10 daqiqadan keyin qayta ishga tushiring. Hech narsa o'zgartirilmadi."
     for ip in $ips; do
         case "$local_ips" in *" $ip "*) match=1 ;; esac
     done
+    PORT80_IPS=""
+    for ip in $(port80_ip_list "$ips"); do
+        if name_taken "$ip"; then
+            echo " DIQQAT: $ip $PROXY da boshqa sayt nomi sifatida sozlangan — 80-portdagi IP yo'naltirish unga qo'shilmadi." >&2
+        else
+            PORT80_IPS="${PORT80_IPS:+$PORT80_IPS }$ip"
+        fi
+    done
 
+    if [ -n "$PORT80_IPS" ]; then
+        port80_info="$PORT80_IPS  (http://IP/... ham FlowLink'ga)"
+    else
+        port80_info="qo'shilmaydi (FLOWLINK_PORT80_IP)"
+    fi
     cat <<EOF
 
- Domen:          $DOMAIN  (DNS: ${ips% })
+ Domen:          $DOMAIN  (DNS: $ips)
+ 80-port, IP:    $port80_info
  80/443 nginx:   $PROXY (nginx ${NGINX_VERSION:-?})
  Unga qo'shiladi: $MAIN_CONF${LIVE_CONF:+
                   (va ishlayotgan konteynerda $LIVE_CONF)}
@@ -831,7 +903,7 @@ cmd_domain() {
  Tekshiriladigan saytlar: ${SITE_NAMES:-(nomlar topilmadi)}
 EOF
     if [ -z "$match" ]; then
-        echo " DIQQAT: $DOMAIN -> ${ips% }, bu serverning IP lari:${local_ips% }. Tekshiruv baribir sinab ko'radi."
+        echo " DIQQAT: $DOMAIN -> $ips, bu serverning IP lari:${local_ips% }. Tekshiruv baribir sinab ko'radi."
     fi
 
     say "1/6  $PROXY -> $PROXY_NETWORK tarmog'i"
@@ -839,7 +911,7 @@ EOF
     in_proxy_network "$PROXY" || die "$PROXY ni $PROXY_NETWORK tarmog'iga ulab bo'lmadi."
     echo "    ulangan"
 
-    say "2/6  http://$DOMAIN -> $PROXY -> FlowLink"
+    say "2/6  http://$DOMAIN${PORT80_IPS:+ va http://${PORT80_IPS// / http://}} (80-port) -> $PROXY -> FlowLink"
     make_own_dir   # include'lari uchun papka (bo'sh bo'lsa ham bo'ladi)
     main_new="$(mktemp)"
     main_conf_text > "$main_new"
@@ -908,9 +980,12 @@ CRON
     chmod 644 "$DOMAIN_CRON"
     echo "    cron: $DOMAIN_CRON (sertifikat kuniga 2 marta, tarmoq har daqiqa; log: $DOMAIN_LOG)"
 
+    # Sertifikat haqiqatan tekshiriladi (faqat avtomatik sinovda soxta sertifikat qabul qilinadi).
+    local -a tls=()
+    [ -z "${FLOWLINK_INSECURE_TLS_FOR_TESTS:-}" ] || tls=(-k)
     body=""
     for attempt in 1 2 3 4 5; do
-        body="$(curl -fsS --max-time 10 "https://$DOMAIN/__health__/" 2>/dev/null || true)"
+        body="$(curl -fsS ${tls[@]+"${tls[@]}"} --max-time 10 "https://$DOMAIN/__health__/" 2>/dev/null || true)"
         [ "$body" = ok ] && break
         sleep 2
     done
@@ -918,6 +993,8 @@ CRON
         curl -fsS --max-time 10 -o /dev/null "https://$DOMAIN/__health__/" || true
         die "https://$DOMAIN javob bermadi: $SELF logs nginx; docker logs --tail 50 $PROXY"
     fi
+    pub="${PORT80_IPS%% *}"
+    pub="${pub:-${ips%% *}}"
     cat <<EOF
 
 ==========================================================================
@@ -925,7 +1002,9 @@ CRON
 
  Dashboard:  https://$DOMAIN/__viewer__/
  Admin:      https://$DOMAIN/admin/   (login va parol o'sha-o'sha)
- Qurilma:    http://$DOMAIN:$port  yoki  http://${server_ip:-SERVER_IP}:$port  (o'zgarmadi)
+ Qurilma (Rtu.Config.exe -> Host), istalgani:
+   http://$pub:$port  yoki  http://$DOMAIN:$port   (to'g'ridan-to'g'ri FlowLink)
+   ${PORT80_IPS:+http://$pub  yoki  }http://$DOMAIN   (80-port, $PROXY orqali)
 
  $PROXY da o'zgargani: $PROXY_NETWORK tarmog'i, $MAIN_CONF, $OWN_DIR/
  Sertifikat o'zi yangilanadi (cron). Hammasini qaytarish: $SELF domain-remove

@@ -18,6 +18,9 @@ Qurilma (GSM) ──HTTP──> SERVER_IP:18088 ──> [flowlink-nginx] ──>
                         (yagona port)        katta/chunked tanani     │
                                              buferlaydi, qurilma IP   └─ volume "flowlink_data":
                                              sini uzatadi                 db.sqlite3, captures/, logs/
+
+Brauzer ──HTTPS──> flowlink.fimo.uz:443 ──> [boshqa loyihaning nginx'i] ──flowlink_proxy──> flowlink-nginx:8081
+                   (ixtiyoriy domen)         (80/443 o'shaniki)           (ichki Docker tarmog'i)
 ```
 
 | Yo'l | Vazifa |
@@ -43,6 +46,9 @@ Qurilma (GSM) ──HTTP──> SERVER_IP:18088 ──> [flowlink-nginx] ──>
   `flowlink_default` tarmog'i, `flowlink_data` volume'i), boshqa stack'lar bilan to'qnashmaydi.
 - Hostdagi nginx/apache, systemd, firewall va boshqa konteynerlarga **tegilmaydi**.
   Skript faqat `flowlink` compose loyihasini boshqaradi.
+- Yagona istisno — domen (ixtiyoriy, pastda): 80/443 ni egallagan nginx konteyneriga
+  bitta fayl va bitta papka qo'shiladi, har o'zgarish `nginx -t` va o'sha saytlarning
+  javoblari bilan tekshiriladi, xato bo'lsa avvalgi holatiga qaytariladi.
 - Resurslar cheklangan: app 1 CPU / 768 MB, nginx 0.5 CPU / 128 MB. Docker loglari
   har bir konteynerga 3×10 MB dan oshmaydi.
 
@@ -99,6 +105,8 @@ Birinchi marta 2–5 daqiqa ketadi (image'lar yuklanadi), keyingilari tezroq.
 ```
 http://SERVER_IP:18088
 ```
+Domen ulangan bo'lsa (pastda), portsiz ham bo'ladi — 80-portga ketadi:
+`http://SERVER_IP` yoki `http://flowlink.fimo.uz`.
 → **Save**. Qurilma so'rov yuborishi bilan dashboard'da paydo bo'ladi.
 Jonli kuzatish: `bash flowlink.sh logs`.
 
@@ -122,6 +130,8 @@ Loyiha papkasida bajariladi (root bo'lmasangiz, boshiga `sudo` qo'shing):
 | `bash flowlink.sh backup` | Baza + xom fayllar → `./backups/` |
 | `bash flowlink.sh restart` | Qayta ishga tushirish |
 | `bash flowlink.sh down` | To'xtatish (ma'lumotlar volume'da qoladi) |
+| `bash flowlink.sh domain <domen>` | Faqat domenni sozlash / tekshirish (`up` ham buni qiladi) |
+| `bash flowlink.sh domain-remove` | Domenni olib tashlash (boshqa loyiha nginx'i avvalgi holatiga) |
 
 ### Kodni yangilash
 Papkani yana xuddi shu buyruq bilan yuklang (fayllar ustidan yoziladi), keyin `up`:
@@ -140,8 +150,12 @@ Baza va xom fayllar Docker volume'ida — saqlanib qoladi. Git ishlatsangiz: `gi
 | `DJANGO_SECRET_KEY` | (generatsiya) | Majburiy |
 | `DJANGO_DEBUG` | `0` | Serverda doim `0` |
 | `DJANGO_ALLOWED_HOSTS` | `*` | Cheklasangiz qurilma ishlatadigan IP/domenni qo'shing, aks holda so'rovlari 400 bilan rad etiladi |
-| `DJANGO_HTTPS` | `0` | Admin HTTPS domen orqali ochilsa `1` |
-| `DJANGO_CSRF_TRUSTED_ORIGINS` | — | `https://domen` (HTTPS admin uchun) |
+| `FLOWLINK_DOMAIN` | — | Domen, masalan `flowlink.fimo.uz`. Yozilsa `up` uni ham sozlaydi (pastda) |
+| `CERTBOT_EMAIL` | — | Let's Encrypt uchun email (ixtiyoriy) |
+| `FLOWLINK_PROXY_CONTAINER` | — | 80/443 dagi nginx konteyneri nomi — faqat avtomatik topilmasa |
+| `FLOWLINK_PORT80_IP` | — (domen IP si) | 80-portga `Host: IP` bilan kelgan so'rovlar ham FlowLink'ga; `off` — o'chirish, yoki IP lar ro'yxati |
+| `DJANGO_HTTPS` | `0` | `1` — cookie'lar Secure (keyin admin'ga faqat https domen orqali kiriladi) |
+| `DJANGO_CSRF_TRUSTED_ORIGINS` | — | Qo'shimcha https manzillar; `FLOWLINK_DOMAIN` niki avtomatik qo'shiladi |
 | `DJANGO_SUPERUSER_USERNAME` | `admin` | Avtomatik yaratiladigan admin login |
 | `DJANGO_SUPERUSER_PASSWORD` | (generatsiya) | Admin paroli. Faqat birinchi yaratishda ishlatiladi; keyin parolni admin panelda yoki `bash flowlink.sh manage changepassword admin` bilan almashtiring |
 | `GUNICORN_WORKERS` | `3` | gunicorn worker soni |
@@ -151,24 +165,46 @@ O'zgartirgach: `bash flowlink.sh up`.
 **Portni o'zgartirish:** `.env` da `FLOWLINK_PORT=...` ni o'zgartiring → `bash flowlink.sh up`
 (skript yangi port bo'shligini tekshiradi). Keyin qurilma Host'ini ham yangilang.
 
-### Domen + HTTPS (ixtiyoriy, faqat dashboard/admin uchun)
-Qurilma `http://SERVER_IP:PORT` da qoladi. Serverdagi mavjud reverse proxy
-(boshqa loyihalar ishlatayotgan nginx, Caddy, Traefik) orqali domen berish mumkin.
-Masalan, hostdagi nginx uchun yangi sayt:
-```nginx
-server {
-    listen 80;
-    server_name flowlink.example.uz;
-    client_max_body_size 50m;
-    location / {
-        proxy_pass http://127.0.0.1:18088;
-        proxy_set_header Host $host;
-    }
-}
-```
-Keyin `sudo certbot --nginx -d flowlink.example.uz`. `.env` ga
-`DJANGO_HTTPS=1` va `DJANGO_CSRF_TRUSTED_ORIGINS=https://flowlink.example.uz`
-yozing → `bash flowlink.sh up`.
+### Domen + HTTPS (ixtiyoriy)
+Serverda 80/443 portlarni boshqa loyihaning **nginx konteyneri** egallagan bo'lsa
+(masalan, `fimo.uz` ni ochayotgan Universalboot), FlowLink unga subdomen bilan ulanadi:
+
+1. Domen panelida (fimo.uz uchun — ahost.uz) **A yozuvi**: nom `flowlink`, qiymat — server IP si
+   (`62.169.27.66`). Tekshirish: `nslookup flowlink.fimo.uz`.
+2. `.env` da `FLOWLINK_DOMAIN=flowlink.fimo.uz` (tayyor `.env` da yozilgan).
+3. `bash flowlink.sh up` — FlowLink'ni ishga tushiradi va domenni sozlaydi.
+4. Dashboard: `https://flowlink.fimo.uz/__viewer__/`.
+
+`up` (yoki `domain`) nima qiladi:
+- o'sha nginx konteynerini FlowLink'ning ichki `flowlink_proxy` tarmog'iga ulaydi
+  (internal tarmoq: konteynerning marshrut va portlari o'zgarmaydi);
+- uning nginx sozlamalari papkasiga (`templates` yoki `conf.d`) `zz-flowlink.conf(.template)`
+  faylini va `flowlink/` papkasini (https qismi + sertifikat) qo'shadi. Uning boshqa
+  fayllari, volume'lari, certbot'i va konteyneriga tegilmaydi;
+- 80-portda ikki nomni FlowLink'ga beradi: domenni va server IP sini (`http://62.169.27.66/...`
+  — qurilmaning Host maydoniga portsiz faqat IP yozilganda). Boshqa nomlar (`fimo.uz` va h.k.)
+  va Host'siz so'rovlar o'sha nginx'da avvalgidek qoladi. IP ni o'chirish: `.env` da
+  `FLOWLINK_PORT80_IP=off`, keyin `bash flowlink.sh up`;
+- har o'zgarishdan keyin `nginx -t` va o'sha nginx'dagi saytlar javobini tekshiradi:
+  biror narsa o'zgarsa, hamma narsa avvalgi holatiga qaytariladi;
+- Let's Encrypt sertifikatini oladi (FlowLink'ning `./certbot` papkasida);
+- `/etc/cron.d/flowlink-domain`: sertifikatni kuniga 2 marta yangilaydi va o'sha nginx
+  konteyneri qayta yaratilsa, bir daqiqada tarmoqqa qayta ulaydi (log: `/var/log/flowlink-domain.log`).
+
+DNS hali tayyor bo'lmasa, `up` buni aytadi: FlowLink baribir `http://IP:PORT` da ishlaydi,
+DNS tuzalgach `bash flowlink.sh up` ni qayta bajaring.
+
+Qurilma uchun manzillar (istalgani):
+- `http://SERVER_IP:18088` yoki `http://flowlink.fimo.uz:18088` — to'g'ridan-to'g'ri FlowLink,
+  hamma sarlavhalar o'zgarmay saqlanadi (eng aniq yo'l);
+- `http://SERVER_IP` yoki `http://flowlink.fimo.uz` (80-port) — o'sha nginx orqali FlowLink'ga.
+  Bu yerda faqat `/admin/` va `/__viewer__/` https ga yo'naltiriladi, qolgani redirect'siz.
+
+Olib tashlash: `bash flowlink.sh domain-remove` (va kompyuterdagi `.env` da `FLOWLINK_DOMAIN=` ni bo'shating).
+
+80/443 ni hostdagi nginx (konteyner emas), Caddy yoki Traefik egallagan bo'lsa, `domain`
+ishlamaydi — o'sha proxy'da domenni `http://127.0.0.1:18088` ga yo'naltiring va `.env` da
+`DJANGO_CSRF_TRUSTED_ORIGINS=https://domen` yozing.
 
 ### Xizmat ko'rsatish
 - **Zaxira**: `bash flowlink.sh backup` → `backups/db_*.sqlite3` va `backups/captures_*.tar.gz`.
@@ -189,6 +225,7 @@ yozing → `bash flowlink.sh up`.
 | `Docker'ga ulanib bo'lmadi` | `sudo` bilan ishga tushiring |
 | `$'\r': command not found` | Windows qator oxirlari: `sed -i 's/\r$//' flowlink.sh` |
 | Qurilma ulanmayapti | Provayder firewall'ida port ochiqmi; `bash flowlink.sh logs nginx` da so'rov ko'rinyaptimi |
+| 80-portdagi so'rov dashboard'da yo'q | O'sha nginx logida qurilma IP si bormi: `docker logs --tail 100 <nginx konteyneri>`; 301 bo'lsa, qurilma boshqa `Host` yuboryapti yoki umuman yubormayapti — `:18088` ni ishlating |
 
 ---
 
@@ -224,12 +261,12 @@ rtu/protocol.py  ->  build_response()
 
 ## Fayllar tarkibi
 ```
-flowlink.sh                     # Docker boshqaruv skripti (up/status/logs/manage/backup/down)
+flowlink.sh                     # Docker boshqaruvi (up/status/logs/manage/backup/down/domain)
 docker-compose.yml              # app + nginx, yagona port, volume, cheklovlar
 Dockerfile                      # Django + gunicorn image
 docker/entrypoint.sh            # migratsiya, keyin gunicorn
-docker/nginx/                   # nginx image va sozlamasi
-.env                            # TAYYOR sozlamalar (maxfiy, GitHub'ga yuklanmaydi)
+docker/nginx/                   # nginx image: 8080 (qurilma), 8081 (domen proxy'si uchun)
+.env                            # TAYYOR sozlamalar (MAXFIY: kalit va admin paroli)
 .env.example                    # sozlamalar namunasi
 gunicorn.conf.py                # gunicorn sozlamalari
 requirements.txt                # Django 5.2, gunicorn, whitenoise

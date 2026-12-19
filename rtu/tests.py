@@ -121,6 +121,10 @@ class ViewerTests(TempCapturesMixin, TestCase):
         self.client.login(username="admin", password="pw")
         self.assertContains(self.client.get("/__viewer__/"), "/x")
         self.assertContains(self.client.get(f"/__viewer__/{self.rec.pk}/"), "61 62 63")
+        # Dashboard har 5 soniyada yangilanadi: /favicon.ico so'rovlari yozuvlarni to'ldirib yubormasin.
+        for url in ("/__viewer__/", f"/__viewer__/{self.rec.pk}/"):
+            self.assertContains(self.client.get(url), '<link rel="icon" href="data:,">')
+        self.assertEqual(RawRequest.objects.count(), 1)
 
     def test_raw_download(self):
         url = f"/__viewer__/{self.rec.pk}/raw/"
