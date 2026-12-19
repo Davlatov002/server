@@ -251,6 +251,22 @@ class DeviceProtocolTests(TempCapturesMixin, TestCase):
         self.assertEqual(rows[0]["rtu_time"], "2026-12-20 01:30:00")
         self.assertEqual(RawRequest.objects.get(path="/instant/2").body_size, 43)
 
+    def test_real_instant_without_modbus_reply(self):
+        """Haqiqiy qurilmadan kelgan 39 bayt (#3069): ПР200 javob bermagan -> -1.0, Fault=1."""
+        import csv
+        body = bytes.fromhex("ea070c14020231000080bf00010900000032002e00320032002e0036002e0032003600"
+                             "01000000")
+        rec = protocol.decode_instant(body)
+        self.assertEqual((rec["ok"], rec["p1"], rec["p2"], rec["fault"]), (False, None, None, 1))
+        self.assertEqual((rec["rtu_time"], rec["firmware"], rec["device_id"]),
+                         ("2026-12-20 02:02:49", "2.22.6.26", 1))
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA_DIR=Path(tmp)):
+            with self.assertLogs("flowlink", level="WARNING") as logs:
+                self.client.post("/instant/2", data=body, content_type="application/octet-stream")
+            self.assertTrue(any("JAVOB YO'Q" in m for m in logs.output))
+            row = list(csv.DictReader(open(Path(tmp) / "readings.csv", encoding="utf-8")))[0]
+        self.assertEqual((row["p1"], row["p2"], row["fault"]), ("", "", "1"))
+
     def test_broken_instant_still_acknowledged(self):
         with tempfile.TemporaryDirectory() as tmp, override_settings(DATA_DIR=Path(tmp)):
             body = self._instant_body(1, 2)[:13] + b"\xff\xff\xff\x7f" + b"\x00" * 8

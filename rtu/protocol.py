@@ -204,6 +204,9 @@ def device_descriptor(d: dict) -> bytes:
     return bytes(out)
 
 
+NO_RESPONSE = struct.pack("<f", -1.0)   # RTU qurilmadan javob ololmadi
+
+
 def decode_instant(body: bytes) -> dict:
     """
     Rtu.Models.Controllers.Instant (MxSerializer):
@@ -227,8 +230,11 @@ def decode_instant(body: bytes) -> dict:
         "device_id": dev_id,
         "reg2": reg2,
         "reg3": reg3,
-        "p1": reg2 / 100.0,   # ПР200: reg2 = P1 x 100
-        "p2": reg3 / 100.0,   # ПР200: reg3 = P2 x 100
+        # RTU ПР200 dan Modbus javobini ololmasa, Voltage = -1.0 (00 00 80 bf), Fault = 1
+        # bo'ladi — bu holda reg2/reg3 qiymat emas, P1/P2 bo'sh qoldiriladi.
+        "ok": raw != NO_RESPONSE,
+        "p1": reg2 / 100.0 if raw != NO_RESPONSE else None,   # ПР200: reg2 = P1 x 100
+        "p2": reg3 / 100.0 if raw != NO_RESPONSE else None,   # ПР200: reg3 = P2 x 100
         "voltage_float": v_float,
         "voltage_float_swapped": v_float_swapped,
         "ac": ac,
@@ -244,13 +250,21 @@ def _save_instant(rec: dict):
     from django.conf import settings
     from django.utils import timezone
 
-    logging.getLogger("flowlink").info(
-        "INSTANT dev=%s P1=%.2f P2=%.2f (reg2=%s reg3=%s float=%r swapped=%r) "
-        "AC=%s Fault=%s rtu_time=%s",
-        rec["device_id"], rec["p1"], rec["p2"], rec["reg2"], rec["reg3"],
-        rec["voltage_float"], rec["voltage_float_swapped"], rec["ac"],
-        rec["fault"], rec["rtu_time"],
-    )
+    log = logging.getLogger("flowlink")
+    if rec["ok"]:
+        log.info(
+            "INSTANT dev=%s P1=%.2f P2=%.2f (reg2=%s reg3=%s float=%r swapped=%r) "
+            "AC=%s Fault=%s rtu_time=%s",
+            rec["device_id"], rec["p1"], rec["p2"], rec["reg2"], rec["reg3"],
+            rec["voltage_float"], rec["voltage_float_swapped"], rec["ac"],
+            rec["fault"], rec["rtu_time"],
+        )
+    else:
+        log.warning(
+            "INSTANT dev=%s JAVOB YO'Q: RTU qurilmadan Modbus javobini ololmadi (float=-1.0, "
+            "Fault=%s) — manzil, tezlik, 8N1 va A/B simlarini tekshiring. rtu_time=%s",
+            rec["device_id"], rec["fault"], rec["rtu_time"],
+        )
     # Saqlanadigan ma'lumotlar papkasi (Docker'da /data volume'i; kod papkasi emas).
     path = settings.DATA_DIR / "readings.csv"
     new = not path.exists()
@@ -260,7 +274,8 @@ def _save_instant(rec: dict):
             w.writerow(["server_time", "rtu_time", "device_id", "p1", "p2",
                         "reg2", "reg3", "voltage_float", "ac", "fault"])
         w.writerow([timezone.localtime().isoformat(timespec="seconds"),
-                    rec["rtu_time"], rec["device_id"], rec["p1"], rec["p2"],
+                    rec["rtu_time"], rec["device_id"],
+                    "" if rec["p1"] is None else rec["p1"], "" if rec["p2"] is None else rec["p2"],
                     rec["reg2"], rec["reg3"], rec["voltage_float"],
                     rec["ac"], rec["fault"]])
 
