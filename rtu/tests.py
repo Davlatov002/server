@@ -190,10 +190,47 @@ class DeviceProtocolTests(TempCapturesMixin, TestCase):
 
     def test_device_count_is_one_byte(self):
         resp = self._get("/task/dev/count/2")
-        self.assertEqual((resp.status_code, resp.content), (200, bytes([protocol.DEVICE_COUNT])))
+        self.assertEqual((resp.status_code, resp.content), (200, bytes([len(protocol.DEVICES)])))
+
+    def test_device_descriptor_is_28_bytes(self):
+        import struct
+        resp = self._get("/task/dev/0/2")
+        self.assertEqual((resp.status_code, len(resp.content)), (200, 28))
+        dev_id, dev_type, address, *_rest = struct.unpack("<iHHHHHiBBBBiBB", resp.content)
+        d = protocol.DEVICES[0]
+        self.assertEqual((dev_id, dev_type, address), (d["id"], d["type"], d["address"]))
+        self.assertEqual(self._get(f"/task/dev/{len(protocol.DEVICES)}/2").status_code, 404)
+
+    @staticmethod
+    def _instant_body(reg2, reg3, fw="JP2.22.6.26", dev_id=1):
+        import struct
+        return (struct.pack("<HBBBBB", 2026, 12, 20, 1, 30, 0) + struct.pack("<HH", reg2, reg3)
+                + bytes([1, 0]) + struct.pack("<i", len(fw)) + fw.encode("utf-16-le")
+                + struct.pack("<i", dev_id))
+
+    def test_instant_is_decoded_into_readings_csv(self):
+        import csv
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA_DIR=Path(tmp)):
+            resp = self.client.post("/instant/2", data=self._instant_body(6265, 16742),
+                                    content_type="application/octet-stream")
+            self.assertEqual((resp.status_code, resp["Content-Length"]), (200, "0"))
+            rows = list(csv.DictReader(open(Path(tmp) / "readings.csv", encoding="utf-8")))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["p1"], rows[0]["p2"], rows[0]["device_id"]), ("62.65", "167.42", "1"))
+        self.assertEqual(rows[0]["rtu_time"], "2026-12-20 01:30:00")
+        self.assertEqual(RawRequest.objects.get(path="/instant/2").body_size, 43)
+
+    def test_broken_instant_still_acknowledged(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA_DIR=Path(tmp)):
+            body = self._instant_body(1, 2)[:13] + b"\xff\xff\xff\x7f" + b"\x00" * 8
+            with self.assertLogs("flowlink", level="ERROR"):
+                resp = self.client.post("/instant/2", data=body, content_type="application/octet-stream")
+            self.assertEqual(resp.status_code, 200)
+            self.assertFalse((Path(tmp) / "readings.csv").exists())
+        self.assertEqual(RawRequest.objects.filter(path="/instant/2").count(), 1)
 
     def test_no_task_no_device_no_update_is_404(self):
-        for path in ("/task/2", "/task/dev/1/2", "/update/info/2"):
+        for path in ("/task/2", "/update/info/2"):
             resp = self._get(path)
             self.assertEqual((resp.status_code, resp.content), (404, b""), path)
 

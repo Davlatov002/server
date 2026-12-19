@@ -262,6 +262,25 @@ Testlar: `python manage.py test rtu`
 
 ---
 
+## RS-485 qurilmalari (OWEN ПР200)
+`rtu/protocol.py` dagi `DEVICES` ro'yxati RTU'ga qaysi qurilmani so'rashni aytadi
+(`GET /task/dev/count/2`, `GET /task/dev/0/2` — 28 baytli tavsif). ПР200 `type: 255` (PS)
+sifatida beriladi: RTU Modbus RTU funksiya 03 bilan holding registr 0..5 ni o'qiydi va
+har 10 daqiqada `POST /instant/2` yuboradi.
+
+ПР200 da (OWEN Logic) RS-485: **Modbus RTU Slave**, manzil **1**, **9600 8N1**; registrlar:
+
+| Registr | Qiymat |
+|---|---|
+| 2 | P1 × 100 (butun son, 16 bit) |
+| 3 | P2 × 100 (butun son, 16 bit) |
+| 0, 1, 4, 5 | 0 |
+
+Kelgan qiymatlar: logda `INSTANT dev=1 P1=.. P2=..` qatori (`bash flowlink.sh logs app`) va
+`/data/readings.csv` (ko'rish: `docker exec flowlink-app-1 cat /data/readings.csv`; zaxiraga
+ham kiradi). Manzil/tezlik boshqacha bo'lsa, `DEVICES` ni o'zgartirib `bash flowlink.sh up`,
+keyin RTU'ni o'chirib-yoqing (ro'yxatni faqat ishga tushganda oladi).
+
 ## Protokolni ochish (keyingi qadam)
 Bu server **birinchi qadam**: qurilma nima yuborishini ko'rsatadi. Qurilma
 ma'lumotni "muvaffaqiyatli yuborildi" deb hisoblashi uchun server FlowLink
