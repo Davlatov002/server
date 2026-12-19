@@ -1,0 +1,25 @@
+# Maxfiy va o'zgaruvchan fayllar image ichiga tushmasin.
+.env
+.env.*
+!.env.example
+db.sqlite3
+db.sqlite3-*
+captures/
+logs/
+data/
+backups/
+staticfiles/
+*.log
+*.log.*
+
+# Keraksizlar
+.git/
+.gitignore
+.gitattributes
+.idea/
+.vscode/
+venv/
+.venv/
+__pycache__/
+*.pyc
+docker/nginx/

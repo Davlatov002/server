@@ -1,0 +1,159 @@
+import tempfile
+from pathlib import Path
+
+from django.contrib.auth.models import User
+from django.test import TestCase, override_settings
+
+from .models import RawRequest
+from . import protocol
+
+
+class TempCapturesMixin:
+    """Testlar xom fayllarni loyiha captures/ papkasiga emas, vaqtinchalik papkaga yozadi."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        override = override_settings(CAPTURES_DIR=Path(tmp.name))
+        override.enable()
+        cls.addClassCleanup(override.disable)
+
+
+class CaptureTests(TempCapturesMixin, TestCase):
+    def test_post_works_with_csrf_checks_enabled(self):
+        # Qurilma CSRF token yubormaydi — capture baribir 200 qaytarishi kerak.
+        from django.test import Client
+        resp = Client(enforce_csrf_checks=True).post(
+            "/upload", data=b"\x00\x01", content_type="application/octet-stream"
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(RawRequest.objects.count(), 1)
+
+    def test_any_path_and_method_is_captured(self):
+        body = b"\x01\x02MxSerializer\x00\xff"
+        resp = self.client.post(
+            "/api/v1/handshake?id=7",
+            data=body,
+            content_type="application/octet-stream",
+            HTTP_AUTHORIZATION="Basic dGVzdDp0ZXN0",
+            HTTP_USER_AGENT="RTU-GSM900",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("X-Server-Time", resp)
+
+        rec = RawRequest.objects.get()
+        self.assertEqual(rec.method, "POST")
+        self.assertEqual(rec.path, "/api/v1/handshake")
+        self.assertEqual(rec.query_string, "id=7")
+        self.assertEqual(rec.body_bytes, body)
+        self.assertEqual(rec.body_size, len(body))
+        self.assertEqual(rec.authorization, "Basic dGVzdDp0ZXN0")
+        self.assertEqual(rec.user_agent, "RTU-GSM900")
+        self.assertTrue(rec.capture_file.endswith("__POST__api_v1_handshake.bin"))
+
+    def test_get_without_body(self):
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        rec = RawRequest.objects.get()
+        self.assertEqual(rec.body_size, 0)
+        self.assertEqual(rec.capture_file, "")
+
+    def test_hostile_path_gives_safe_filename(self):
+        resp = self.client.post(
+            "/../../etc/%00passwd/" + "a" * 500,
+            data=b"x",
+            content_type="application/octet-stream",
+        )
+        self.assertEqual(resp.status_code, 200)
+        rec = RawRequest.objects.get()
+        name = rec.capture_file.replace("\\", "/").rsplit("/", 1)[-1]
+        self.assertLess(len(name), 160)
+        self.assertNotIn("..", name.split("__", 2)[2])
+        self.assertNotIn("\x00", name)
+
+    @override_settings(BEHIND_PROXY=True)
+    def test_real_ip_behind_proxy_and_proxy_headers_dropped(self):
+        self.client.post(
+            "/data", data=b"1", content_type="application/octet-stream",
+            HTTP_X_REAL_IP="203.0.113.5", HTTP_X_FORWARDED_PROTO="http",
+        )
+        rec = RawRequest.objects.get()
+        self.assertEqual(rec.remote_addr, "203.0.113.5")
+        self.assertNotIn("X-Real-Ip", rec.headers)
+        self.assertNotIn("X-Forwarded-Proto", rec.headers)
+
+    def test_proxy_headers_kept_when_not_behind_proxy(self):
+        self.client.post(
+            "/data", data=b"1", content_type="application/octet-stream",
+            HTTP_X_REAL_IP="203.0.113.5",
+        )
+        rec = RawRequest.objects.get()
+        self.assertEqual(rec.remote_addr, "127.0.0.1")
+        self.assertEqual(rec.headers.get("X-Real-Ip"), "203.0.113.5")
+
+
+# Productionда manifest storage collectstatic talab qiladi; testda oddiy storage.
+PLAIN_STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+}
+
+
+@override_settings(STORAGES=PLAIN_STORAGES)
+class ViewerTests(TempCapturesMixin, TestCase):
+    def setUp(self):
+        self.client.post("/x", data=b"abc", content_type="application/octet-stream")
+        self.rec = RawRequest.objects.get()
+
+    def test_viewer_requires_login(self):
+        for url in ("/__viewer__/", f"/__viewer__/{self.rec.pk}/"):
+            resp = self.client.get(url)
+            self.assertEqual(resp.status_code, 302, url)
+            self.assertIn("/admin/login/", resp["Location"])
+        # Login sahifasiga yo'naltirish qurilma yozuvi sifatida saqlanmaydi.
+        self.assertEqual(RawRequest.objects.count(), 1)
+
+    def test_viewer_for_staff(self):
+        User.objects.create_user("admin", password="pw", is_staff=True)
+        self.client.login(username="admin", password="pw")
+        self.assertContains(self.client.get("/__viewer__/"), "/x")
+        self.assertContains(self.client.get(f"/__viewer__/{self.rec.pk}/"), "61 62 63")
+
+    def test_raw_download(self):
+        url = f"/__viewer__/{self.rec.pk}/raw/"
+        self.assertEqual(self.client.get(url).status_code, 302)
+        User.objects.create_user("admin", password="pw", is_staff=True)
+        self.client.login(username="admin", password="pw")
+        resp = self.client.get(url)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.content, b"abc")
+        self.assertIn(f"flowlink_{self.rec.pk}.bin", resp["Content-Disposition"])
+        self.assertContains(self.client.get(f"/__viewer__/{self.rec.pk}/"), url)
+
+    def test_admin_pages_for_superuser(self):
+        User.objects.create_superuser("root", password="pw")
+        self.client.login(username="root", password="pw")
+        self.assertEqual(self.client.get("/admin/rtu/rawrequest/").status_code, 200)
+        resp = self.client.get(f"/admin/rtu/rawrequest/{self.rec.pk}/change/")
+        self.assertContains(resp, "61 62 63")
+        self.assertEqual(self.client.get("/admin/rtu/rawrequest/add/").status_code, 403)
+
+    def test_health(self):
+        resp = self.client.get("/__health__/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.content, b"ok")
+        self.assertEqual(RawRequest.objects.count(), 1)
+
+
+class ProtocolTests(TestCase):
+    def test_timestamp_scan_is_bounded(self):
+        data = b"\x00" * (5 * 1024 * 1024)
+        self.assertEqual(protocol.guess_timestamps(data), [])
+
+    def test_timestamp_found(self):
+        import struct
+        data = b"\xaa\xbb" + struct.pack("<I", 1_700_000_000) + b"\xcc"
+        found = protocol.guess_timestamps(data)
+        self.assertTrue(any(off == 2 and fmt == "<I" for off, _, fmt, _, _ in found))

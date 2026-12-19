@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<title>So'rov #{{ rec.pk }}</title>
+<style>
+  body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#1b2733;background:#f7f8fa}
+  h1,h2{color:#1b4a7a} h2{font-size:16px;margin-top:22px}
+  pre{background:#0f1b2a;color:#d6e2f0;padding:12px;border-radius:6px;overflow:auto;font-size:12px;line-height:1.4}
+  table{border-collapse:collapse} td,th{border:1px solid #d7dee6;padding:4px 10px;font-size:13px;text-align:left}
+  th{background:#eef3fb} a{color:#1b4a7a}
+  .k{color:#7a8694}
+</style>
+</head>
+<body>
+  <p><a href="/__viewer__/">&larr; ro'yxatga qaytish</a></p>
+  <h1>So'rov #{{ rec.pk }} — {{ rec.method }} {{ rec.path }}</h1>
+  <table>
+    <tr><th>Vaqt</th><td>{{ rec.received_at }}</td></tr>
+    <tr><th>IP</th><td>{{ rec.remote_addr }}</td></tr>
+    <tr><th>Query</th><td>{{ rec.query_string }}</td></tr>
+    <tr><th>Content-Type</th><td>{{ rec.content_type }}</td></tr>
+    <tr><th>Content-Length</th><td>{{ rec.content_length }}</td></tr>
+    <tr><th>Authorization</th><td>{{ rec.authorization }}</td></tr>
+    <tr><th>User-Agent</th><td>{{ rec.user_agent }}</td></tr>
+    <tr><th>Tana hajmi</th><td>{{ analysis.size }} bayt{% if analysis.size %} &nbsp;<a href="/__viewer__/{{ rec.pk }}/raw/">&#11015; .bin yuklab olish</a>{% endif %}</td></tr>
+    <tr><th>Diskdagi fayl</th><td>{{ rec.capture_file }}</td></tr>
+    <tr><th>Qaytarilgan status</th><td>{{ rec.response_status }}</td></tr>
+  </table>
+
+  <h2>Barcha sarlavhalar</h2>
+  <table>
+    {% for k, v in headers.items %}
+    <tr><th>{{ k }}</th><td>{{ v }}</td></tr>
+    {% endfor %}
+  </table>
+
+  <h2>Tana — hex dump</h2>
+  <pre>{{ analysis.hexdump }}</pre>
+
+  <h2>Ichidagi o'qiladigan matnlar</h2>
+  <pre>{% for off, s in analysis.strings %}@{{ off }}: {{ s }}
+{% empty %}(topilmadi){% endfor %}</pre>
+
+  <h2>Ehtimoliy vaqt belgilari (timestamp)</h2>
+  <pre>{% for off, size, fmt, val, iso in analysis.timestamps %}offset {{ off }}  {{ size }}B  {{ fmt }}  {{ val }}  ->  {{ iso }}
+{% empty %}(topilmadi){% endfor %}</pre>
+</body>
+</html>

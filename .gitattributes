@@ -1,0 +1,7 @@
+# Linux konteyner/serverda ishlaydigan fayllar doim LF bo'lsin (Windows CRLF ularni buzadi).
+* text=auto eol=lf
+*.sh text eol=lf
+Dockerfile text eol=lf
+docker/** text eol=lf
+*.bin binary
+*.sqlite3 binary

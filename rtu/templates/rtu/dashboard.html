@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="5">
+<title>FlowLink RTU — kelgan so'rovlar</title>
+<style>
+  body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#1b2733;background:#f7f8fa}
+  h1{font-size:20px;color:#1b4a7a}
+  table{border-collapse:collapse;width:100%;background:#fff}
+  th,td{border:1px solid #d7dee6;padding:6px 10px;font-size:13px;text-align:left}
+  th{background:#2b5797;color:#fff}
+  tr:nth-child(even){background:#f4f7fb}
+  a{color:#1b4a7a;text-decoration:none}
+  .muted{color:#7a8694}
+  .pill{background:#e8f2ec;color:#1c5c36;border-radius:10px;padding:1px 8px;font-size:12px}
+</style>
+</head>
+<body>
+  <h1>FlowLink RTU — kelgan so'rovlar <span class="muted">(har 5 soniyada yangilanadi)</span></h1>
+  <p class="muted">Jami ko'rsatilgan: {{ requests|length }} ta (oxirgi 200). Admin: <a href="/admin/">/admin/</a></p>
+  <table>
+    <tr>
+      <th>#</th><th>Vaqt</th><th>Metod</th><th>Yo'l</th>
+      <th>Hajm</th><th>IP</th><th>Content-Type</th><th>Auth</th>
+    </tr>
+    {% for r in requests %}
+    <tr>
+      <td><a href="/__viewer__/{{ r.pk }}/">{{ r.pk }}</a></td>
+      <td>{{ r.received_at|date:"H:i:s d/m" }}</td>
+      <td>{{ r.method }}</td>
+      <td><a href="/__viewer__/{{ r.pk }}/">{{ r.path }}</a></td>
+      <td><span class="pill">{{ r.body_size }} B</span></td>
+      <td>{{ r.remote_addr }}</td>
+      <td>{{ r.content_type }}</td>
+      <td class="muted">{{ r.authorization|truncatechars:24 }}</td>
+    </tr>
+    {% empty %}
+    <tr><td colspan="8" class="muted">Hali so'rov kelmagan. Qurilma Host'ini shu serverga yo'naltiring.</td></tr>
+    {% endfor %}
+  </table>
+</body>
+</html>

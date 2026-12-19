@@ -1,0 +1,82 @@
+# FlowLink RTU capture server — Docker Compose.
+#
+# Boshqaruv:  ./flowlink.sh up | status | logs | manage | backup | down
+#
+# Boshqa loyihalarga xalaqit bermaslik uchun:
+#   - hostga FAQAT bitta port chiqariladi: FLOWLINK_PORT (.env, standart 18088);
+#     gunicorn (8000) faqat ichki Docker tarmog'ida, tashqariga ochilmaydi;
+#   - loyiha nomi "flowlink": konteyner, tarmoq va volume nomlari
+#     flowlink-* / flowlink_* bo'ladi va boshqa stack'lar bilan to'qnashmaydi;
+#   - hostdagi nginx/apache, systemd, firewall'ga tegilmaydi;
+#   - CPU/xotira va log hajmi cheklangan.
+name: flowlink
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  app:
+    build:
+      context: .
+    image: flowlink-app:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # .env da nima bo'lishidan qat'i nazar, konteyner ichida shunday bo'lishi shart.
+      FLOWLINK_DATA_DIR: /data
+      DJANGO_BEHIND_PROXY: "1"
+      GUNICORN_BIND: 0.0.0.0:8000
+    volumes:
+      - data:/data
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/__health__/', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+    logging: *default-logging
+
+  nginx:
+    build:
+      context: ./docker/nginx
+    image: flowlink-nginx:latest
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      # Qurilma + dashboard. Host porti .env dagi FLOWLINK_PORT.
+      - "${FLOWLINK_PORT:-18088}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/__health__/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+    logging: *default-logging
+
+volumes:
+  # Baza (db.sqlite3), xom fayllar (captures/) va loglar.
+  # "docker compose down" o'chirmaydi; faqat "down -v" o'chiradi.
+  data:

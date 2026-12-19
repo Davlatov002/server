@@ -1,0 +1,24 @@
+# Maxfiy sozlamalar
+.env
+
+# Ma'lumotlar (Docker'da "flowlink_data" volume ichida)
+db.sqlite3
+db.sqlite3-*
+captures/*
+!captures/.gitkeep
+data/
+backups/
+logs/
+*.log
+*.log.*
+staticfiles/
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# IDE
+.idea/
+.vscode/
