@@ -1,5 +1,5 @@
 # Maxfiy sozlamalar
-.env
+
 
 # Ma'lumotlar (Docker'da "flowlink_data" volume ichida)
 db.sqlite3
