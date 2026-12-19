@@ -22,3 +22,7 @@ venv/
 # IDE
 .idea/
 .vscode/
+
+# Let's Encrypt sertifikati va kalitlari (bash flowlink.sh domain, serverda)
+certbot/
+.flowlink.lock

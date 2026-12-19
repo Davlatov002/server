@@ -217,3 +217,59 @@ class CookieIsolationTests(TestCase):
         self.assertEqual(client.get("/__viewer__/").status_code, 200)
         # Boshqa loyihaning sessiya cookie'siga tegilmadi.
         self.assertEqual(client.cookies["sessionid"].value, "other-project-session")
+
+
+PROXY_SSL = ("HTTP_X_FORWARDED_PROTO", "https")
+
+
+@override_settings(STORAGES=PLAIN_STORAGES, SECURE_PROXY_SSL_HEADER=PROXY_SSL,
+                   ALLOWED_HOSTS=["*"], CSRF_TRUSTED_ORIGINS=[])
+class DomainProxyTests(TestCase):
+    """https://DOMEN -> boshqa loyiha nginx'i -> FlowLink nginx (8081) -> Django."""
+
+    DOMAIN = "flowlink.example.uz"
+
+    def _login(self, *, proto_header=True):
+        from django.test import Client
+        User.objects.create_superuser("admin", password="pw")
+        client = Client(enforce_csrf_checks=True)
+        extra = {"HTTP_HOST": self.DOMAIN}
+        if proto_header:
+            extra["HTTP_X_FORWARDED_PROTO"] = "https"
+        resp = client.get("/admin/login/", **extra)
+        token = resp.cookies["flowlink_csrftoken"].value
+        return client.post(
+            "/admin/login/",
+            {"csrfmiddlewaretoken": token, "username": "admin", "password": "pw",
+             "next": "/__viewer__/"},
+            HTTP_ORIGIN=f"https://{self.DOMAIN}",
+            HTTP_REFERER=f"https://{self.DOMAIN}/admin/login/",
+            **extra,
+        )
+
+    def test_https_login_via_proxy(self):
+        resp = self._login()
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp["Location"], "/__viewer__/")
+
+    def test_https_login_without_proto_header_needs_trusted_origin(self):
+        # "https" sarlavhasi yo'qolsa: FLOWLINK_DOMAIN bo'lmasa 403, bo'lsa ishlaydi.
+        self.assertEqual(self._login(proto_header=False).status_code, 403)
+        User.objects.all().delete()
+        with self.settings(CSRF_TRUSTED_ORIGINS=[f"https://{self.DOMAIN}"]):
+            self.assertEqual(self._login(proto_header=False).status_code, 302)
+
+    def test_flowlink_domain_setting(self):
+        import os
+        import subprocess
+        import sys
+        from django.conf import settings
+        env = dict(os.environ, FLOWLINK_DOMAIN="FlowLink.Example.uz",
+                   DJANGO_ALLOWED_HOSTS="10.0.0.5", DJANGO_CSRF_TRUSTED_ORIGINS="",
+                   DJANGO_SETTINGS_MODULE="flowlink_server.settings")
+        code = ("import django; django.setup(); from django.conf import settings as s; "
+                "print(s.ALLOWED_HOSTS); print(s.CSRF_TRUSTED_ORIGINS)")
+        out = subprocess.run([sys.executable, "-c", code], env=env, cwd=settings.BASE_DIR,
+                             capture_output=True, text=True, check=True).stdout
+        self.assertIn("flowlink.example.uz", out.splitlines()[0])
+        self.assertEqual(out.splitlines()[1], "['https://flowlink.example.uz']")

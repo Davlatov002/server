@@ -8,6 +8,8 @@
 #   - loyiha nomi "flowlink": konteyner, tarmoq va volume nomlari
 #     flowlink-* / flowlink_* bo'ladi va boshqa stack'lar bilan to'qnashmaydi;
 #   - hostdagi nginx/apache, systemd, firewall'ga tegilmaydi;
+#   - domen (bash flowlink.sh domain): 80/443 ni egallagan boshqa loyihaning nginx'i
+#     faqat ichki flowlink_proxy tarmog'iga ulanadi (pastda);
 #   - CPU/xotira va log hajmi cheklangan.
 name: flowlink
 
@@ -61,6 +63,16 @@ services:
     ports:
       # Qurilma + dashboard. Host porti .env dagi FLOWLINK_PORT.
       - "${FLOWLINK_PORT:-18088}:8080"
+    networks:
+      default: {}
+      # Domen (bash flowlink.sh domain): 80/443 ni egallagan boshqa loyihaning nginx
+      # konteyneri shu tarmoqqa ulanadi va domenni http://flowlink-gateway:8081 ga uzatadi.
+      proxy:
+        aliases:
+          - flowlink-gateway
+    volumes:
+      # Let's Encrypt tekshiruvi fayllari (certbot --webroot, bash flowlink.sh domain).
+      - ./certbot/www:/var/www/certbot:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/__health__/"]
       interval: 30s
@@ -75,6 +87,14 @@ services:
           cpus: "0.5"
           memory: 128M
     logging: *default-logging
+
+networks:
+  # Faqat FlowLink nginx va (domen ulangan bo'lsa) boshqa loyihaning nginx konteyneri.
+  # internal: tashqariga chiqish yo'q va hech kimning default marshruti emas, shuning
+  # uchun unga qo'shilish o'sha konteynerning marshrut va portlarini o'zgartirmaydi.
+  proxy:
+    name: flowlink_proxy
+    internal: true
 
 volumes:
   # Baza (db.sqlite3), xom fayllar (captures/) va loglar.

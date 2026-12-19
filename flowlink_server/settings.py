@@ -80,6 +80,15 @@ if "*" not in ALLOWED_HOSTS:
 # Admin'ga HTTPS domen orqali kirilsa: https://flowlink.example.uz
 CSRF_TRUSTED_ORIGINS = env_list("DJANGO_CSRF_TRUSTED_ORIGINS")
 
+# Domen (bash flowlink.sh domain uni .env ga yozadi): https://DOMEN dan admin'ga
+# kirish proxy'ning "https" sarlavhasi biror sababdan yo'qolsa ham ishlashi uchun.
+FLOWLINK_DOMAIN = os.environ.get("FLOWLINK_DOMAIN", "").strip().lower()
+if FLOWLINK_DOMAIN:
+    if "*" not in ALLOWED_HOSTS:
+        ALLOWED_HOSTS.append(FLOWLINK_DOMAIN)
+    if f"https://{FLOWLINK_DOMAIN}" not in CSRF_TRUSTED_ORIGINS:
+        CSRF_TRUSTED_ORIGINS.append(f"https://{FLOWLINK_DOMAIN}")
+
 # Server nginx ortida turibdimi (X-Real-IP va X-Forwarded-Proto ga ishonish).
 BEHIND_PROXY = env_bool("DJANGO_BEHIND_PROXY", default=False)
 if BEHIND_PROXY:

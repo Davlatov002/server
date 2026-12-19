@@ -2,16 +2,20 @@
 # ==========================================================================
 # FlowLink RTU capture server — Docker boshqaruv skripti.
 #
-#   sudo bash flowlink.sh up                 o'rnatish / yangilash
+#   sudo bash flowlink.sh up                 o'rnatish / yangilash (+ domen, agar .env da
+#                                            FLOWLINK_DOMAIN yozilgan bo'lsa)
 #   sudo bash flowlink.sh status             holat va port
 #   sudo bash flowlink.sh logs [app|nginx]   loglar (chiqish: Ctrl+C)
 #   sudo bash flowlink.sh manage <buyruq>    manage.py, masalan: manage createsuperuser
 #   sudo bash flowlink.sh backup             baza + xom fayllar -> ./backups/
 #   sudo bash flowlink.sh restart            qayta ishga tushirish
 #   sudo bash flowlink.sh down               to'xtatish (ma'lumotlar saqlanadi)
+#   sudo bash flowlink.sh domain <domen>     https://domen orqali ochish (pastda "Domen")
+#   sudo bash flowlink.sh domain-remove      domenni olib tashlash
 #
 # Faqat "flowlink" compose loyihasini boshqaradi: boshqa konteynerlar,
-# hostdagi nginx, systemd va firewall'ga tegmaydi.
+# hostdagi nginx, systemd va firewall'ga tegmaydi. Yagona istisno — "domain":
+# 80/443 ni egallagan nginx konteyneriga bitta fayl va bitta papka qo'shadi.
 # ==========================================================================
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
@@ -36,6 +40,29 @@ require_docker() {
         || die "Docker Compose v2 (\"docker compose\") topilmadi. Ubuntu: sudo apt install docker-compose-v2"
     docker info >/dev/null 2>&1 \
         || die "Docker'ga ulanib bo'lmadi. sudo bilan ishga tushiring: sudo bash $(printf '%q' "$(pwd)/flowlink.sh") $CMD"
+}
+
+# Bir vaqtda bitta up/down/domain; cron'dagi "domain-link" kutmaydi (keyingi daqiqada).
+LOCK_FILE=.flowlink.lock
+LOCK_HELD="${FLOWLINK_LOCK_HELD:-}"   # "up" ichidan chaqirilgan "domain": qulf ota jarayonda
+lock_usable() {
+    command -v flock >/dev/null 2>&1 || return 1
+    if [ -e "$LOCK_FILE" ]; then [ -w "$LOCK_FILE" ]; else [ -w . ]; fi
+}
+take_lock() {
+    [ -z "$LOCK_HELD" ] || return 0
+    lock_usable || return 0
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        echo "Boshqa flowlink.sh buyrug'i ishlayapti — tugashini kutyapman..." >&2
+        flock 9
+    fi
+    LOCK_HELD=1
+}
+try_lock() {
+    lock_usable || return 0
+    exec 9>"$LOCK_FILE"
+    flock -n 9
 }
 
 # .env dan bitta qiymatni o'qish.
@@ -138,8 +165,77 @@ wait_ready() {
     die "http://127.0.0.1:$port/__health__/ javob bermadi — yuqoridagi loglarni ko'ring."
 }
 
+# ---------------------------------------------------------------------------
+# flowlink_proxy tarmog'i: domen uchun boshqa loyihaning nginx konteyneri unga ulanadi.
+# ---------------------------------------------------------------------------
+PROXY_NETWORK=flowlink_proxy        # docker-compose.yml: networks.proxy
+DOMAIN_CRON=/etc/cron.d/flowlink-domain
+DOMAIN_LOG=/var/log/flowlink-domain.log
+
+in_proxy_network() {   # $1 = konteyner: flowlink_proxy da-mi
+    local nets
+    nets="$(docker inspect "$1" --format '{{range $n, $_ := .NetworkSettings.Networks}} {{$n}} {{end}}' 2>/dev/null || true)"
+    case " $nets " in *" $PROXY_NETWORK "*) return 0 ;; esac
+    return 1
+}
+
+# 443-portni (host tomonida) egallagan, FlowLink'niki bo'lmagan konteyner;
+# yoki .env dagi FLOWLINK_PROXY_CONTAINER.
+proxy_container() {
+    local name
+    name="$(env_get FLOWLINK_PROXY_CONTAINER)"
+    if [ -z "$name" ]; then
+        name="$(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null \
+                | awk '$1 !~ /^flowlink-/ && /:443->/ { print $1; exit }' || true)"
+    fi
+    printf '%s' "$name"
+}
+
+link_proxy() {   # $1 = konteyner -> flowlink_proxy (bo'lmasa ulaydi)
+    docker network inspect "$PROXY_NETWORK" >/dev/null 2>&1 || return 0
+    in_proxy_network "$1" && return 0
+    docker network connect "$PROXY_NETWORK" "$1"
+    echo "$(date '+%F %T') $1 -> $PROXY_NETWORK tarmog'iga ulandi"
+}
+
+# Docker ishlatilayotgan tarmoqni o'chirmaydi va qayta yarata olmaydi: compose ishidan
+# oldin boshqa loyihalarning konteynerlari vaqtincha uziladi, keyin qaytariladi.
+PROXY_GUESTS=()
+leave_proxy_network() {
+    local name owner
+    for name in $(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' "$PROXY_NETWORK" 2>/dev/null || true); do
+        owner="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$name" 2>/dev/null || true)"
+        [ "$owner" = flowlink ] && continue
+        if docker network disconnect "$PROXY_NETWORK" "$name" >/dev/null 2>&1; then
+            PROXY_GUESTS+=("$name")
+            echo "    $name vaqtincha $PROXY_NETWORK tarmog'idan uzildi"
+        fi
+    done
+}
+
+back_to_proxy_network() {
+    local name
+    for name in ${PROXY_GUESTS[@]+"${PROXY_GUESTS[@]}"}; do
+        if docker network connect "$PROXY_NETWORK" "$name" >/dev/null 2>&1; then
+            echo "    $name yana $PROXY_NETWORK tarmog'ida"
+        fi
+    done
+    PROXY_GUESTS=()
+}
+
+# Domen sozlangan bo'lsa (cron fayli bor), o'sha nginx tarmoqda bo'lsin.
+relink_domain() {
+    local proxy
+    [ -f "$DOMAIN_CRON" ] && [ -n "$(env_get FLOWLINK_DOMAIN)" ] || return 0
+    proxy="$(proxy_container)"
+    [ -n "$proxy" ] || return 0
+    link_proxy "$proxy" >/dev/null 2>&1 || true
+}
+
+domain_ready() { [ -f "$DOMAIN_CRON" ] && [ -n "$(env_get FLOWLINK_DOMAIN)" ]; }
+
 summary() {
-    local port=$1 old_port=$2 ip admin_user admin_info
+    local port=$1 old_port=$2 ip admin_user admin_info domain_info=""
     ip="$(hostname -I 2>/dev/null | awk '{ print $1 }' || true)"
     ip="${ip:-SERVER_IP}"
     admin_user="$(env_get DJANGO_SUPERUSER_USERNAME)"
@@ -148,6 +244,10 @@ summary() {
               (ko'rish: grep SUPERUSER_PASSWORD $(printf '%q' "$(pwd)/.env"))"
     else
         admin_info="yaratish: $SELF manage createsuperuser"
+    fi
+    if domain_ready; then
+        domain_info="
+ Domen:       https://$(env_get FLOWLINK_DOMAIN)/__viewer__/"
     fi
     cat <<EOF
 
@@ -158,7 +258,7 @@ summary() {
    Bulutli serverda bu ichki IP bo'lishi mumkin — serverning public IP sini
    yozing. Provayder firewall'ida (security group) $port/tcp ni oching.
 
- Dashboard:   http://$ip:$port/__viewer__/
+ Dashboard:   http://$ip:$port/__viewer__/$domain_info
  Admin:       $admin_info
  Loglar:      $SELF logs
  Zaxira:      $SELF backup
@@ -176,6 +276,7 @@ EOF
 
 cmd_up() {
     require_docker
+    take_lock
 
     say "1/4  Sozlamalar (.env)"
     if [ -f .env ]; then
@@ -230,17 +331,43 @@ cmd_up() {
     fi
 
     say "3/4  Image'larni yig'ish va konteynerlarni ishga tushirish"
-    if ! compose up -d --build --remove-orphans; then
+    # Let's Encrypt tekshiruvi papkasi (nginx'ga mount qilinadi; domen bo'lmasa bo'sh turadi).
+    mkdir -p certbot/www
+    chmod 755 certbot certbot/www 2>/dev/null || true
+    compose build || die "Image yig'ilmadi — yuqoridagi xatoni ko'ring."
+    leave_proxy_network
+    if ! compose up -d --remove-orphans; then
+        back_to_proxy_network
         compose ps || true
         compose logs --tail=80 app nginx || true
         die "Ishga tushmadi — yuqoridagi loglarni ko'ring."
     fi
+    back_to_proxy_network
 
     say "4/4  Tekshiruv"
     wait_ready "$port"
+    relink_domain
     # Faqat FlowLink'ning eski (dangling) image'lari tozalanadi — boshqa loyihalarniki emas.
     docker image prune -f --filter "label=uz.flowlink.project=flowlink" >/dev/null 2>&1 || true
+
+    # .env da FLOWLINK_DOMAIN bo'lsa — domen ham (har safar: faqat to'g'ri bo'lmagani tuzatiladi).
+    # Domen qadami muvaffaqiyatsiz bo'lsa ham FlowLink http://IP:PORT da ishlayveradi.
+    local domain domain_failed=""
+    domain="$(env_get FLOWLINK_DOMAIN)"
+    if [ -n "$domain" ]; then
+        say "Domen: $domain"
+        # Alohida jarayon: "set -e" unda ham to'liq ishlaydi (|| ichidagi subshell'da o'chadi).
+        FLOWLINK_LOCK_HELD=1 bash "$(pwd)/flowlink.sh" domain "$domain" || domain_failed=1
+    fi
     summary "$port" "$old_port"
+    if [ -n "$domain_failed" ]; then
+        cat <<EOF
+
+ !!! Domen ($domain) hali sozlanmadi — sababi yuqorida "XATO:" qatorida.
+ !!! FlowLink baribir ishlayapti: http://SERVER_IP:$port
+ !!! Tuzatgach (masalan, DNS A yozuvi qo'shilgach) qayta: $SELF up
+EOF
+    fi
 }
 
 cmd_status() {
@@ -252,6 +379,18 @@ cmd_status() {
         echo
         echo "Port: $port   (qurilma: http://SERVER_IP:$port)"
     fi
+    if domain_ready; then
+        echo "Domen: https://$(env_get FLOWLINK_DOMAIN)/__viewer__/"
+    fi
+}
+
+cmd_down() {
+    require_docker
+    take_lock
+    # Domen uchun ulangan boshqa loyihaning nginx'i uziladi, aks holda tarmoq o'chmaydi.
+    # Keyingi "up" (yoki cron, bir daqiqada) uni qayta ulaydi.
+    leave_proxy_network
+    compose down
 }
 
 cmd_manage() {
@@ -279,6 +418,584 @@ cmd_backup() {
     ls -lh "$dir/db_$ts.sqlite3" "$dir/captures_$ts.tar.gz"
 }
 
+# ==========================================================================
+# Domen: https://DOMEN -> 80/443 ni egallagan boshqa loyihaning nginx konteyneri -> FlowLink
+#
+#   bash flowlink.sh domain flowlink.example.uz   sozlash (qayta ishga tushirish xavfsiz)
+#   bash flowlink.sh domain-remove                hammasini qaytarish
+#   cron: domain-renew (sertifikat, kuniga 2 marta), domain-link (tarmoq, har daqiqa)
+#
+# O'sha loyihada o'zgaradigani — boshqa hech narsasiga (compose fayllari, volume'lari,
+# sertifikatlari, certbot'i) tegilmaydi, konteyneri qayta ishga tushirilmaydi:
+#   1. Uning nginx konteyneri FlowLink'ning ichki tarmog'i flowlink_proxy ga ulanadi
+#      ("docker network connect"). Tarmoq internal: marshrut, port va nomlari o'zgarmaydi.
+#      Konteyner qayta yaratilsa tarmoqdan chiqadi — cron bir daqiqada qayta ulaydi.
+#   2. Nginx sozlamalari papkasiga (templates yoki conf.d) bitta fayl zz-flowlink.conf
+#      (.template) va bitta papka flowlink/ (https qismi va sertifikat).
+#   3. "nginx -s reload" (to'xtatmasdan), doim "nginx -t" dan keyin. Tekshiruv o'tmasa
+#      yoki o'sha nginx'dagi saytlarning javob kodlari o'zgarsa — hamma fayl avvalgi
+#      holatiga qaytariladi.
+# Bu fayllar o'sha nginx ishga tushishiga to'sqinlik qilmaydi: FlowLink nomi so'rov
+# vaqtida aniqlanadi, https qismi wildcard include bilan o'qiladi (papka yo'q bo'lsa ham).
+# Sertifikat: Let's Encrypt (certbot Docker image'i), FlowLink'ning ./certbot papkasida.
+# ==========================================================================
+PROXY_UPSTREAM=http://flowlink-gateway:8081   # FlowLink nginx: flowlink_proxy dagi nomi, ichki port
+CONF_NAME=zz-flowlink.conf
+CERTBOT_IMAGE="${FLOWLINK_CERTBOT_IMAGE:-certbot/certbot:latest}"
+DOMAIN_RE='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$'
+
+proxy_env() {   # $1 = nom, $2 = standart: nginx konteynerining muhit o'zgaruvchisi
+    local value
+    value="$(grep -E "^$1=" <<< "$PROXY_ENV" | tail -n 1 | cut -d= -f2- || true)"
+    printf '%s' "${value:-$2}"
+}
+
+# O'sha nginx sozlamalarini qayerdan o'qiydi -> MAIN_CONF (server fayli), LIVE_CONF
+# (templates rejimida ishlayotgan konteynerdagi nusxa), READ_DIR, OWN_DIR, OWN_DIR_IN_NGINX.
+detect_proxy_layout() {
+    local tdir tsuffix odir confd="" etcn="" tmpl="" src dst name
+    PROXY_ENV="$(docker inspect "$PROXY" --format '{{range .Config.Env}}{{println .}}{{end}}')"
+    tdir="$(proxy_env NGINX_ENVSUBST_TEMPLATE_DIR /etc/nginx/templates)"
+    tsuffix="$(proxy_env NGINX_ENVSUBST_TEMPLATE_SUFFIX .template)"
+    odir="$(proxy_env NGINX_ENVSUBST_OUTPUT_DIR /etc/nginx/conf.d)"
+    while IFS='|' read -r src dst; do
+        { [ -n "$dst" ] && [ -d "$src" ]; } || continue
+        case "$dst" in
+            /etc/nginx/conf.d) confd="$src" ;;
+            /etc/nginx) etcn="$src" ;;
+            "$tdir") tmpl="$src" ;;
+        esac
+    done < <(docker inspect "$PROXY" --format '{{range .Mounts}}{{.Source}}|{{.Destination}}{{println}}{{end}}')
+    if [ -z "$confd" ] && [ -n "$etcn" ] && [ -d "$etcn/conf.d" ]; then confd="$etcn/conf.d"; fi
+
+    # "zz-": nginx conf.d/*.conf ni nom tartibida o'qiydi va har port uchun birinchi
+    # server standart (noma'lum nomlar, IP orqali so'rovlar) bo'ladi. Biznikini oxirida.
+    if [ -n "$confd" ]; then
+        MAIN_CONF="$confd/$CONF_NAME"
+        LIVE_CONF=""
+        READ_DIR=/etc/nginx/conf.d
+        OWN_DIR="$confd/flowlink"
+        OWN_DIR_IN_NGINX=/etc/nginx/conf.d/flowlink
+    elif [ -n "$tmpl" ] && docker exec "$PROXY" test -f /docker-entrypoint.d/20-envsubst-on-templates.sh; then
+        # Rasmiy nginx image'i har ishga tushishda templates dan conf.d yasaydi; o'sha fayl
+        # hozir ishlayotgan konteynerning conf.d siga ham yoziladi.
+        MAIN_CONF="$tmpl/$CONF_NAME$tsuffix"
+        LIVE_CONF="$odir/$CONF_NAME"
+        READ_DIR="$odir"
+        OWN_DIR="$tmpl/flowlink"
+        OWN_DIR_IN_NGINX="$tdir/flowlink"
+        # envsubst konteynerdagi o'zgaruvchilarni almashtiradi: ularning birortasi
+        # faylimizdagi nginx o'zgaruvchisi bilan bir xil nomda bo'lmasin.
+        for name in host remote_addr scheme request_uri flowlink_upstream; do
+            if grep -q "^$name=" <<< "$PROXY_ENV"; then
+                die "$PROXY konteynerida '$name' muhit o'zgaruvchisi bor — envsubst uni FlowLink fayliga qo'yib yuboradi. Hech narsa o'zgartirilmadi."
+            fi
+        done
+    else
+        echo "$PROXY da /etc/nginx/conf.d ham, templates ham server papkasi emas — konteyner ichiga" >&2
+        echo "yozilgan fayl keyingi ishga tushishda yo'qoladi. Uning mount'lari:" >&2
+        docker inspect "$PROXY" --format '{{range .Mounts}}    {{.Source}} -> {{.Destination}}{{println}}{{end}}' >&2
+        die "Hech narsa o'zgartirilmadi."
+    fi
+}
+
+# nginx -T: DOMAIN FlowLink'niki bo'lmagan server_name da bormi.
+name_taken() {
+    awk -v d="$DOMAIN" -v ours="$READ_DIR/$CONF_NAME" -v own="$OWN_DIR_IN_NGINX/" '
+        /^# configuration file / { f = $4; sub(/:$/, "", f); next }
+        $1 == "server_name" && f != ours && index(f, own) != 1 {
+            for (i = 2; i <= NF; i++) {
+                t = $i; stop = (t ~ /;/); sub(/;.*/, "", t)
+                if (t == d) found = 1
+                if (stop) break
+            }
+        }
+        END { exit !found }' <<< "$PROXY_CONFIG"
+}
+
+# nginx -T: o'sha nginx'dagi saytlar nomlari (biznikisiz, "_", localhost va wildcard'larsiz), 8 tagacha.
+site_names() {
+    awk -v d="$DOMAIN" '
+        $1 == "server_name" {
+            for (i = 2; i <= NF; i++) {
+                t = $i; stop = (t ~ /;/); sub(/;.*/, "", t)
+                if (t != d && t != "localhost" && t ~ /^[A-Za-z0-9.-]+\.[A-Za-z0-9-]+$/ && !seen[t]++) {
+                    print t
+                    if (++n == 8) exit
+                }
+                if (stop) break
+            }
+        }' <<< "$PROXY_CONFIG"
+}
+
+http_code() {   # $1 = URL, $2 = host:port (127.0.0.1 ga)
+    local code
+    code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 8 --resolve "$2:127.0.0.1" "$1" 2>/dev/null || true)"
+    printf '%s' "${code:-000}"
+}
+
+# O'sha nginx'dagi saytlarning javob kodlari: har o'zgarishdan oldin va keyin solishtiriladi.
+# Noma'lum nom faqat http da (u standart serverni ko'rsatadi; https da o'sha loyihaning
+# ilovasiga borib xato yozdirmasin).
+sites_snapshot() {
+    local name
+    printf '(boshqa nom) http=%s\n' "$(http_code http://flowlink-check.invalid/ flowlink-check.invalid:80)"
+    for name in $SITE_NAMES; do
+        printf '%s http=%s https=%s\n' "$name" \
+            "$(http_code "http://$name/" "$name:80")" "$(http_code "https://$name/" "$name:443")"
+    done
+}
+
+verify_sites() {
+    local now attempt
+    for attempt in 1 2 3; do
+        now="$(sites_snapshot)"
+        [ "$now" = "$SITES_BEFORE" ] && return 0
+        sleep 3
+    done
+    echo "    $PROXY dagi saytlar javobi o'zgardi (avval / hozir):" >&2
+    printf '%s\n' "$SITES_BEFORE" | sed 's/^/      avval: /' >&2
+    printf '%s\n' "$now" | sed 's/^/      hozir: /' >&2
+    return 1
+}
+
+proxy_nginx_check() { docker exec "$PROXY" nginx -t >/dev/null 2>&1; }
+
+RELOADED=""
+proxy_nginx_reload() {   # faqat signal: yangi worker'lar ishga tushadi, eskilari so'rovlarini tugatadi
+    docker exec "$PROXY" nginx -s reload >/dev/null 2>&1
+    RELOADED=1
+    sleep 3
+}
+
+# templates rejimi: ishlayotgan konteynerga ham shablon bilan bir xil fayl (unda
+# konteyner o'zgaruvchilari yo'q, envsubst ham aynan shu faylni yasaydi).
+sync_live_conf() {
+    [ -n "$LIVE_CONF" ] || return 0
+    if [ -f "$MAIN_CONF" ]; then
+        docker exec -i "$PROXY" sh -c 'cat > "$1"' sh "$LIVE_CONF" < "$MAIN_CONF"
+    else
+        docker exec "$PROXY" rm -f "$LIVE_CONF"
+    fi
+}
+
+# Juft argumentlar: server fayli va yangi mazmuni (fayl) yoki "-" (o'chirish). Hammasi
+# joyiga qo'yiladi, keyin nginx -t -> reload -> saytlar tekshiruvi. Biror qadam o'tmasa,
+# hamma fayl avvalgi holatiga qaytariladi va skript to'xtaydi.
+replace_files() {
+    local backup index=0 dest new mode
+    local -a pairs=("$@")
+    backup="$(mktemp -d)"
+    while [ "$index" -lt "${#pairs[@]}" ]; do
+        dest="${pairs[$index]}"
+        if [ -e "$dest" ]; then cp -p "$dest" "$backup/$index"; fi
+        index=$((index + 2))
+    done
+    index=0
+    while [ "$index" -lt "${#pairs[@]}" ]; do
+        dest="${pairs[$index]}"
+        new="${pairs[$((index + 1))]}"
+        if [ "$new" = "-" ]; then
+            rm -f "$dest"
+        else
+            mode=644
+            case "$dest" in *.pem) mode=600 ;; esac
+            install -m "$mode" "$new" "$dest"
+        fi
+        index=$((index + 2))
+    done
+    sync_live_conf
+
+    local problem=""
+    if ! proxy_nginx_check; then
+        docker exec "$PROXY" nginx -t >&2 || true
+        problem="nginx FlowLink fayllarini qabul qilmadi (nginx -t); nginx qayta yuklanmadi"
+    else
+        proxy_nginx_reload
+        verify_sites || problem="$PROXY dagi saytlar javobi o'zgardi"
+    fi
+    if [ -z "$problem" ]; then
+        rm -rf "$backup"
+        return 0
+    fi
+
+    index=0
+    while [ "$index" -lt "${#pairs[@]}" ]; do
+        dest="${pairs[$index]}"
+        if [ -e "$backup/$index" ]; then cp -p "$backup/$index" "$dest"; else rm -f "$dest"; fi
+        index=$((index + 2))
+    done
+    sync_live_conf
+    rm -rf "$backup"
+    if [ -n "$RELOADED" ] && proxy_nginx_check; then proxy_nginx_reload; fi
+    die "$problem. Hamma fayl avvalgi holatiga qaytarildi."
+}
+
+render() {   # stdin -> stdout, o'rinbosarlar to'ldiriladi
+    sed -e "s|__DOMAIN__|$DOMAIN|g" -e "s|__OWN_DIR__|$OWN_DIR_IN_NGINX|g" \
+        -e "s|__UPSTREAM__|$PROXY_UPSTREAM|g" -e "s|^__HTTP2__$|$HTTP2_LINE|"
+}
+
+# Asosiy fayl: 80-port (qurilma, Let's Encrypt tekshiruvi, admin) va https qismining include'i.
+main_conf_text() {
+    render <<'NGINX'
+# FlowLink (__DOMAIN__) — FlowLink loyihasining flowlink.sh skripti yozgan (u qayta yozishi
+# mumkin); "bash flowlink.sh domain-remove" olib tashlaydi. FlowLink o'z Docker
+# konteynerlarida ishlaydi; bu nginx faqat uning domenini __UPSTREAM__ ga
+# (Docker tarmog'i flowlink_proxy orqali) uzatadi.
+# Bu fayl nginx ishga tushishiga to'sqinlik qilmaydi: nom so'rov vaqtida aniqlanadi,
+# https qismi esa wildcard include bilan o'qiladi (papka bo'sh yoki yo'q bo'lsa ham bo'ladi).
+
+server {
+    listen 80;
+    server_name __DOMAIN__;
+
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $flowlink_upstream __UPSTREAM__;
+
+    client_max_body_size 50m;
+    underscores_in_headers on;
+    ignore_invalid_headers off;
+
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 120s;
+
+    # Admin va dashboard: https ishlagach https-redirect.inc ularni https ga o'tkazadi.
+    location ^~ /admin/ {
+        include __OWN_DIR__/*.inc;
+        proxy_pass $flowlink_upstream;
+    }
+
+    location ^~ /__viewer__/ {
+        include __OWN_DIR__/*.inc;
+        proxy_pass $flowlink_upstream;
+    }
+
+    # Qolgani (qurilma, Let's Encrypt tekshiruvi) oddiy HTTP da, redirect'siz.
+    location / {
+        proxy_pass $flowlink_upstream;
+    }
+}
+
+# https: sertifikat olingach yoziladi, uning yonida.
+include __OWN_DIR__/*.conf;
+NGINX
+}
+
+https_conf_text() {
+    render <<'NGINX'
+# FlowLink (__DOMAIN__) https orqali — flowlink.sh yozgan; sertifikat shu papkada, u yangilab turadi.
+
+server {
+    listen 443 ssl;
+__HTTP2__
+    server_name __DOMAIN__;
+
+    ssl_certificate     __OWN_DIR__/fullchain.pem;
+    ssl_certificate_key __OWN_DIR__/privkey.pem;
+
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    set $flowlink_upstream __UPSTREAM__;
+
+    client_max_body_size 50m;
+    underscores_in_headers on;
+    ignore_invalid_headers off;
+
+    location / {
+        proxy_pass $flowlink_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 120s;
+    }
+}
+NGINX
+}
+
+redirect_inc_text() {
+    render <<'NGINX'
+# flowlink.sh yozgan: https://__DOMAIN__ ishlagach admin va dashboard https ga o'tadi.
+return 301 https://__DOMAIN__$request_uri;
+NGINX
+}
+
+# Bizning papkamiz (https qismi va sertifikat). O'sha loyiha papkasi git'da bo'lishi
+# mumkin — ichidagi hamma narsa u yerda e'tiborsiz qoladi.
+make_own_dir() {
+    mkdir -p "$OWN_DIR"
+    chmod 700 "$OWN_DIR"
+    printf '*\n' > "$OWN_DIR/.gitignore"
+}
+
+run_certbot() {
+    mkdir -p certbot/conf certbot/www
+    chmod 700 certbot/conf
+    chmod 755 certbot certbot/www
+    docker run --rm \
+        -v "$(pwd)/certbot/conf:/etc/letsencrypt" \
+        -v "$(pwd)/certbot/www:/var/www/certbot" \
+        "$CERTBOT_IMAGE" "$@"
+}
+
+# Sertifikat, https qismi va redirect bizning papkaga — biror narsa farq qilsa.
+# Hech narsa o'zgarmasa 1 qaytaradi.
+install_https() {
+    local live="certbot/conf/live/$DOMAIN" https_new inc_new pairs=()
+    if ! cmp -s "$live/fullchain.pem" "$OWN_DIR/fullchain.pem" || ! cmp -s "$live/privkey.pem" "$OWN_DIR/privkey.pem"; then
+        pairs+=("$OWN_DIR/fullchain.pem" "$live/fullchain.pem" "$OWN_DIR/privkey.pem" "$live/privkey.pem")
+    fi
+    https_new="$(mktemp)"
+    https_conf_text > "$https_new"
+    cmp -s "$https_new" "$OWN_DIR/https.conf" || pairs+=("$OWN_DIR/https.conf" "$https_new")
+    inc_new="$(mktemp)"
+    redirect_inc_text > "$inc_new"
+    cmp -s "$inc_new" "$OWN_DIR/https-redirect.inc" || pairs+=("$OWN_DIR/https-redirect.inc" "$inc_new")
+    if [ "${#pairs[@]}" -eq 0 ]; then
+        rm -f "$https_new" "$inc_new"
+        return 1
+    fi
+    replace_files "${pairs[@]}"
+    rm -f "$https_new" "$inc_new"
+}
+
+# $1 = setup | renew | remove, $2 = domen (bo'sh bo'lsa .env dagi FLOWLINK_DOMAIN).
+domain_prepare() {
+    [ "$(id -u)" = 0 ] || die "root kerak (boshqa loyihaning nginx papkasiga va /etc/cron.d ga yoziladi): sudo $SELF $CMD"
+    require_docker
+    [ -f .env ] || die ".env yo'q — avval: $SELF up"
+    command -v curl >/dev/null 2>&1 || die "curl kerak: apt-get install -y curl"
+    DOMAIN="${2:-$(env_get FLOWLINK_DOMAIN)}"
+    DOMAIN="$(printf '%s' "$DOMAIN" | tr 'A-Z' 'a-z')"
+    if [ "$1" != remove ]; then
+        [ -n "$DOMAIN" ] || die "Domenni yozing, masalan: $SELF domain flowlink.example.uz"
+        [[ "$DOMAIN" =~ $DOMAIN_RE ]] \
+            || die "Domen noto'g'ri: '$DOMAIN' (masalan: flowlink.example.uz — http:// va / siz)"
+    fi
+
+    PROXY="$(proxy_container)"
+    if [ -z "$PROXY" ]; then
+        [ "$1" = remove ] && return 0
+        die "443-portni hech bir Docker konteyneri egallamagan. 80/443 dagi nginx konteyneri nomini .env dagi FLOWLINK_PROXY_CONTAINER ga yozing."
+    fi
+    docker exec "$PROXY" nginx -v >/dev/null 2>&1 \
+        || die "'$PROXY' nginx konteyneri emas. Domenni o'sha proxy'ning o'zida FlowLink portiga yo'naltiring (README: Domen)."
+    detect_proxy_layout
+    PROXY_CONFIG="$(docker exec "$PROXY" nginx -T 2>/dev/null || true)"
+    grep -Fq "include $READ_DIR/*.conf" <<< "$PROXY_CONFIG" \
+        || die "$PROXY dagi nginx $READ_DIR/*.conf ni o'qimaydi. Hech narsa o'zgartirilmadi."
+
+    # "http2 on;" nginx 1.25.1 dan beri bor; eskisida https usiz.
+    NGINX_VERSION="$(docker exec "$PROXY" nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9.]*\).*|\1|p')"
+    HTTP2_LINE="    http2 on;"
+    if [ -z "$NGINX_VERSION" ] || [ "$(printf '%s\n' 1.25.1 "$NGINX_VERSION" | sort -V | head -n 1)" != 1.25.1 ]; then
+        HTTP2_LINE=""
+    fi
+    SITE_NAMES="$(site_names | tr '\n' ' ')"
+    SITES_BEFORE="$(sites_snapshot)"
+}
+
+cmd_domain() {
+    take_lock
+    domain_prepare setup "${1:-}"
+    [ -d /etc/cron.d ] || die "Serverda cron yo'q (sertifikatni yangilash uchun kerak): apt-get install -y cron"
+    case "$(pwd)" in *[%\"\\]*) die "Loyiha papkasi yo'lida % \" yoki \\ bo'lmasin (cron uchun): $(pwd)" ;; esac
+
+    local port gw ips local_ips server_ip ip match="" main_new probe email attempt body
+    local -a account=()
+    port="$(our_port)"
+    { [ -n "$port" ] && http_ok "$port"; } || die "FlowLink ishlamayapti. Avval: $SELF up"
+    gw="$(compose ps -q nginx 2>/dev/null || true)"
+    { [ -n "$gw" ] && in_proxy_network "$gw"; } \
+        || die "Serverda FlowLink'ning eski versiyasi (flowlink_proxy tarmog'i yo'q). Avval yangi fayllarni yuklab: $SELF up"
+    if name_taken; then
+        die "$DOMAIN $PROXY da boshqa sayt sifatida allaqachon sozlangan — yangi subdomen tanlang. Hech narsa o'zgartirilmadi."
+    fi
+
+    ips="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{ print $1 }' | sort -u | tr '\n' ' ' || true)"
+    local_ips=" $(hostname -I 2>/dev/null || true) "
+    server_ip="$(printf '%s' "$local_ips" | awk '{ print $1 }')"
+    [ -n "${ips// /}" ] || die "$DOMAIN DNS da hali yo'q. Domen panelida A yozuvi qo'shing: ${DOMAIN%%.*} -> ${server_ip:-SERVER_IP}; 5-10 daqiqadan keyin qayta ishga tushiring. Hech narsa o'zgartirilmadi."
+    for ip in $ips; do
+        case "$local_ips" in *" $ip "*) match=1 ;; esac
+    done
+
+    cat <<EOF
+
+ Domen:          $DOMAIN  (DNS: ${ips% })
+ 80/443 nginx:   $PROXY (nginx ${NGINX_VERSION:-?})
+ Unga qo'shiladi: $MAIN_CONF${LIVE_CONF:+
+                  (va ishlayotgan konteynerda $LIVE_CONF)}
+                  $OWN_DIR/  (https qismi + sertifikat)
+ Tekshiriladigan saytlar: ${SITE_NAMES:-(nomlar topilmadi)}
+EOF
+    if [ -z "$match" ]; then
+        echo " DIQQAT: $DOMAIN -> ${ips% }, bu serverning IP lari:${local_ips% }. Tekshiruv baribir sinab ko'radi."
+    fi
+
+    say "1/6  $PROXY -> $PROXY_NETWORK tarmog'i"
+    link_proxy "$PROXY"
+    in_proxy_network "$PROXY" || die "$PROXY ni $PROXY_NETWORK tarmog'iga ulab bo'lmadi."
+    echo "    ulangan"
+
+    say "2/6  http://$DOMAIN -> $PROXY -> FlowLink"
+    make_own_dir   # include'lari uchun papka (bo'sh bo'lsa ham bo'ladi)
+    main_new="$(mktemp)"
+    main_conf_text > "$main_new"
+    if cmp -s "$main_new" "$MAIN_CONF" && { [ -z "$LIVE_CONF" ] || docker exec "$PROXY" test -f "$LIVE_CONF"; }; then
+        echo "    o'z joyida"
+    else
+        replace_files "$MAIN_CONF" "$main_new"
+        echo "    yozildi, tekshirildi (nginx -t, saytlar javobi) va qayta yuklandi"
+    fi
+    rm -f "$main_new"
+
+    say "3/6  Let's Encrypt tekshiruvi yo'li: http://$DOMAIN/.well-known/acme-challenge/"
+    mkdir -p certbot/www/.well-known/acme-challenge
+    chmod 755 certbot certbot/www certbot/www/.well-known certbot/www/.well-known/acme-challenge
+    probe="flowlink-probe-$(gen_token 8)"
+    printf '%s' "$probe" > "certbot/www/.well-known/acme-challenge/$probe"
+    chmod 644 "certbot/www/.well-known/acme-challenge/$probe"
+    body=""
+    for attempt in 1 2 3 4 5; do
+        body="$(curl -s --max-time 10 "http://$DOMAIN/.well-known/acme-challenge/$probe" 2>/dev/null || true)"
+        [ "$body" = "$probe" ] && break
+        sleep 2
+    done
+    rm -f "certbot/www/.well-known/acme-challenge/$probe"
+    if [ "$body" != "$probe" ]; then
+        echo "    http://$DOMAIN/.well-known/acme-challenge/ FlowLink'ga yetib kelmadi." >&2
+        echo "    $DOMAIN ning A yozuvi shu serverga qaraganini tekshiring: nslookup $DOMAIN" >&2
+        die "Sertifikat so'ralmadi (Let's Encrypt limitlari sarflanmadi). http://$DOMAIN sozlamasi qoldi; DNS tuzalgach qayta: $SELF domain $DOMAIN"
+    fi
+    echo "    ishlayapti"
+
+    say "4/6  Let's Encrypt sertifikati: $DOMAIN"
+    email="$(env_get CERTBOT_EMAIL)"
+    if [ -n "$email" ]; then account=(--email "$email" --no-eff-email); else account=(--register-unsafely-without-email); fi
+    run_certbot certonly --webroot -w /var/www/certbot -d "$DOMAIN" --cert-name "$DOMAIN" \
+        --keep-until-expiring --agree-tos --non-interactive "${account[@]}" \
+        || die "Let's Encrypt sertifikat bermadi — yuqoridagi xabarni ko'ring. http://$DOMAIN ishlashda davom etadi."
+    [ -f "certbot/conf/live/$DOMAIN/fullchain.pem" ] || die "certbot certbot/conf/live/$DOMAIN da sertifikat yaratmadi."
+
+    say "5/6  https://$DOMAIN -> $PROXY -> FlowLink"
+    make_own_dir
+    if install_https; then
+        echo "    yozildi, tekshirildi (nginx -t, saytlar javobi) va qayta yuklandi"
+    else
+        echo "    o'z joyida"
+        if [ -z "$RELOADED" ]; then
+            # Fayllar to'g'ri edi, lekin ishlayotgan nginx ularsiz ishga tushgan bo'lishi mumkin.
+            proxy_nginx_check || { docker exec "$PROXY" nginx -t >&2 || true; die "nginx -t xato; qayta yuklanmadi."; }
+            proxy_nginx_reload
+            verify_sites || die "$PROXY dagi saytlar javobi o'zgardi — tekshiring: docker logs --tail 50 $PROXY"
+        fi
+    fi
+
+    say "6/6  .env, cron va tekshiruv"
+    set_env FLOWLINK_DOMAIN "$DOMAIN"
+    # .env o'zgargan bo'lsa app qayta yaratiladi (Django https://$DOMAIN ga ishonadi); aks holda hech narsa qilmaydi.
+    compose up -d app || die "app qayta ishga tushmadi: $SELF logs app"
+    wait_ready "$port"
+    cat > "$DOMAIN_CRON" <<CRON
+# FlowLink ($DOMAIN) — $PROXY orqali ($(pwd)/flowlink.sh). Hammasini olib tashlash:
+#   bash $(pwd)/flowlink.sh domain-remove
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+23 3,15 * * * root bash "$(pwd)/flowlink.sh" domain-renew >> $DOMAIN_LOG 2>&1
+* * * * * root bash "$(pwd)/flowlink.sh" domain-link >> $DOMAIN_LOG 2>&1
+CRON
+    chmod 644 "$DOMAIN_CRON"
+    echo "    cron: $DOMAIN_CRON (sertifikat kuniga 2 marta, tarmoq har daqiqa; log: $DOMAIN_LOG)"
+
+    body=""
+    for attempt in 1 2 3 4 5; do
+        body="$(curl -fsS --max-time 10 "https://$DOMAIN/__health__/" 2>/dev/null || true)"
+        [ "$body" = ok ] && break
+        sleep 2
+    done
+    if [ "$body" != ok ]; then
+        curl -fsS --max-time 10 -o /dev/null "https://$DOMAIN/__health__/" || true
+        die "https://$DOMAIN javob bermadi: $SELF logs nginx; docker logs --tail 50 $PROXY"
+    fi
+    cat <<EOF
+
+==========================================================================
+ https://$DOMAIN ishlayapti.
+
+ Dashboard:  https://$DOMAIN/__viewer__/
+ Admin:      https://$DOMAIN/admin/   (login va parol o'sha-o'sha)
+ Qurilma:    http://$DOMAIN:$port  yoki  http://${server_ip:-SERVER_IP}:$port  (o'zgarmadi)
+
+ $PROXY da o'zgargani: $PROXY_NETWORK tarmog'i, $MAIN_CONF, $OWN_DIR/
+ Sertifikat o'zi yangilanadi (cron). Hammasini qaytarish: $SELF domain-remove
+==========================================================================
+EOF
+}
+
+cmd_domain_renew() {
+    take_lock
+    domain_ready || exit 0
+    domain_prepare renew
+    if [ ! -f "$OWN_DIR/https.conf" ]; then
+        echo "$(date '+%F %T') $PROXY da FlowLink fayllari yo'q (o'sha loyiha papkasi almashganmi?). Qayta: $SELF domain $DOMAIN" >&2
+        exit 0
+    fi
+    run_certbot renew --webroot -w /var/www/certbot --quiet
+    if install_https; then
+        echo "$(date '+%F %T') $DOMAIN sertifikati yangilandi"
+    fi
+}
+
+cmd_domain_link() {
+    try_lock || exit 0
+    command -v docker >/dev/null 2>&1 || exit 0
+    relink_domain_verbose
+}
+
+relink_domain_verbose() {
+    local proxy
+    domain_ready || return 0
+    proxy="$(proxy_container)"
+    [ -n "$proxy" ] || return 0
+    link_proxy "$proxy" || true
+}
+
+cmd_domain_remove() {
+    take_lock
+    domain_prepare remove
+    local file pairs=()
+    if [ -n "$PROXY" ]; then
+        say "$PROXY sozlamalaridagi FlowLink fayllari"
+        pairs=("$MAIN_CONF" -)
+        for file in https.conf https-redirect.inc fullchain.pem privkey.pem; do
+            pairs+=("$OWN_DIR/$file" -)
+        done
+        replace_files "${pairs[@]}"
+        rm -f "$OWN_DIR/.gitignore"
+        rmdir "$OWN_DIR" 2>/dev/null || true
+        echo "    o'chirildi: $MAIN_CONF, $OWN_DIR/"
+        if in_proxy_network "$PROXY"; then
+            docker network disconnect "$PROXY_NETWORK" "$PROXY"
+            echo "    uzildi: $PROXY <- $PROXY_NETWORK"
+        fi
+    else
+        echo "    443-portdagi nginx konteyneri topilmadi — uning fayllariga tegilmadi."
+    fi
+    rm -f "$DOMAIN_CRON"
+    echo "    o'chirildi: $DOMAIN_CRON"
+    # Aks holda keyingi "up" domenni qaytadan sozlaydi.
+    if [ -n "$(env_get FLOWLINK_DOMAIN)" ]; then
+        set_env FLOWLINK_DOMAIN ""
+        echo "    .env: FLOWLINK_DOMAIN bo'shatildi"
+    fi
+    echo
+    echo "Domen olib tashlandi. Sertifikat FlowLink'ning ./certbot papkasida qoldi."
+    echo "FlowLink http://SERVER_IP:$(our_port) da ishlashda davom etadi."
+    echo "Kompyuteringizdagi .env da ham FLOWLINK_DOMAIN ni bo'shating — aks holda papkani"
+    echo "qayta yuklab \"up\" qilganda domen qaytib sozlanadi."
+}
+
 usage() {
     cat <<'EOF'
 FlowLink RTU capture server — Docker boshqaruvi
@@ -290,6 +1007,8 @@ FlowLink RTU capture server — Docker boshqaruvi
   sudo bash flowlink.sh backup             baza + xom fayllar -> ./backups/
   sudo bash flowlink.sh restart            qayta ishga tushirish
   sudo bash flowlink.sh down               to'xtatish (ma'lumotlar saqlanadi)
+  sudo bash flowlink.sh domain <domen>     https://domen (80/443 boshqa loyiha nginx'ida bo'lsa)
+  sudo bash flowlink.sh domain-remove      domenni olib tashlash
 EOF
 }
 
@@ -301,6 +1020,10 @@ case "$CMD" in
     manage)                cmd_manage "$@" ;;
     backup)                cmd_backup ;;
     restart)               require_docker; compose restart ;;
-    down | stop)           require_docker; compose down ;;
+    down | stop)           cmd_down ;;
+    domain)                cmd_domain "${1:-}" ;;
+    domain-renew)          cmd_domain_renew ;;
+    domain-link)           cmd_domain_link ;;
+    domain-remove)         cmd_domain_remove ;;
     *)                     usage ;;
 esac
