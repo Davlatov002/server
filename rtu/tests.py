@@ -332,7 +332,8 @@ class DeviceListTests(TempCapturesMixin, TestCase):
 
     def test_device_added_in_admin_is_sent_to_controller(self):
         resp = self.client.post("/admin/rtu/device/add/", self._form(), follow=True)
-        self.assertContains(resp, "o&#x27;chirib-yoqing")
+        self.assertContains(resp, "chirib-yoqing")
+        self.assertContains(resp, 'href="/admin/rtu/controllertask/add/?task_type=3"')
         self.assertEqual(self.client.get("/task/dev/count/2").content, bytes([2]))
         parsed = self.parse(self.client.get("/task/dev/2/1").content)
         self.assertEqual(
@@ -395,6 +396,49 @@ class DeviceListTests(TempCapturesMixin, TestCase):
             with self.assertLogs("flowlink", level="ERROR"):
                 resp = self.client.get("/task/dev/count/2")
         self.assertEqual((resp.status_code, resp.content, resp["Content-Length"]), (503, b"", "0"))
+
+@override_settings(STORAGES=PLAIN_STORAGES)
+class ControllerTaskTests(TempCapturesMixin, TestCase):
+    """GET/POST /task/{ADDR}: firmware Controller::ProcessRtuTasks bo'yicha."""
+
+    def test_task_lifecycle(self):
+        from .models import TASK_REBOOT, ControllerTask
+        task = ControllerTask.objects.create(controller=2, task_type=TASK_REBOOT)
+        self.assertEqual(self.client.get("/task/5").status_code, 404)   # boshqa kontroller
+        resp = self.client.get("/task/2")
+        self.assertEqual((resp.status_code, resp["Content-Length"]), (200, "9"))
+        rec = protocol.decode_controller_task(resp.content)              # Mx: 7 + u8 + u8
+        self.assertEqual((rec["task_type"], rec["status"]), (TASK_REBOOT, 1))
+        # Kontroller: holat 3 (qabul qildi) -> navbatdan chiqadi, keyin 4 (bajarildi).
+        accepted = resp.content[:8] + bytes([3])
+        self.assertEqual(self.client.post("/task/2", data=accepted,
+                                          content_type="application/octet-stream").status_code, 200)
+        self.assertEqual(self.client.get("/task/2").status_code, 404)
+        self.client.post("/task/2", data=resp.content[:8] + bytes([4]),
+                         content_type="application/octet-stream")
+        task.refresh_from_db()
+        self.assertEqual((task.status, task.deliveries, task.state), (4, 1, "bajarildi"))
+
+    def test_unanswered_task_is_given_at_most_3_times(self):
+        from .models import ControllerTask
+        ControllerTask.objects.create(controller=2)
+        codes = [self.client.get("/task/2").status_code for _ in range(4)]
+        self.assertEqual(codes, [200, 200, 200, 404])
+        self.assertIn("javob kelmadi", ControllerTask.objects.get().state)
+
+    def test_admin_task_pages(self):
+        from django.contrib.auth.models import User
+        User.objects.create_superuser("root", "", "pw-123456")
+        self.client.login(username="root", password="pw-123456")
+        self.assertContains(self.client.get("/admin/rtu/controllertask/add/?task_type=3"),
+                            "qayta olish")
+        self.client.post("/admin/rtu/controllertask/add/",
+                         {"controller": 2, "task_type": 3, "note": ""})
+        resp = self.client.post("/admin/rtu/controllertask/add/",
+                                {"controller": 2, "task_type": 2, "note": ""})
+        self.assertContains(resp, "bajarilmagan vazifa bor")              # ikkinchisi rad etiladi
+        self.assertContains(self.client.get("/admin/rtu/controllertask/"), "navbatda")
+
 
 class EnsureSuperuserTests(TestCase):
     def _run(self, **env):

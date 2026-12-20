@@ -5,11 +5,13 @@ Firmware (JP2.22.6.26, Rtu.Api) IL kodidan aniqlangan:
   - URL: "http://" + Host + ":" + PORT + "/" + controller + "/" + yo'l + "/" + ADDR
   - PORTLAR firmware ichida QATTIQ YOZILGAN (konfiguratordan o'zgarmaydi):
         2052 -> task (time, dev/count, dev/N, vazifalar), instant (reboot)
+                GET /task/{addr}  -> 9 baytli vazifa (models.ControllerTask) yoki 404
+                POST /task/{addr} -> kontroller vazifa holatini yuboradi (3/4/5)
         2082 -> fm, ap, archive, alarm, fb, pro (sarfo'lchagich ma'lumotlari)
         8880 -> update (dasturiy yangilanish)
   - GET  /task/time/{addr}       -> 7 bayt MxSerializer DateTime
   - GET  /task/dev/count/{addr}  -> 1 bayt: sarfo'lchagichlar soni
-  - GET  /task/dev/{addr}/{n}    -> n-sarfo'lchagich tavsifi (28 bayt). DIQQAT: bu yerda
+  - GET  /task/dev/{addr}/{n}    -> n-qurilma tavsifi (26 bayt + login/parol, bo'sh emas). DIQQAT: bu yerda
     ADDR OLDIN, tartib raqami keyin (haqiqiy qurilma: ADDR=2 -> /task/dev/2/0, /task/dev/2/1 ...)
   - GET  /task/{addr}            -> navbatdagi vazifa (yo'q bo'lsa 404)
   - ApiResponse.IsOk == (StatusCode == 200). 404 xato hisoblanmaydi,
@@ -219,6 +221,8 @@ def decode_instant(body: bytes, divisor: int = 100) -> dict:
     (n,) = struct.unpack_from("<i", body, 13)
     fw = body[17 : 17 + 2 * n].decode("utf-16-le", "replace")
     (dev_id,) = struct.unpack_from("<i", body, 17 + 2 * n)
+    # PowerSupplyDriver: 5 urinishning hammasi muvaffaqiyatsiz -> Voltage=-1.0, AC=0, Fault=1.
+    ok = not (raw == NO_RESPONSE and ac == 0 and fault == 1)
     return {
         "rtu_time": f"{y:04d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}:{s:02d}",
         "device_id": dev_id,
@@ -226,9 +230,9 @@ def decode_instant(body: bytes, divisor: int = 100) -> dict:
         "reg3": reg3,
         # RTU ПР200 dan Modbus javobini ololmasa, Voltage = -1.0 (00 00 80 bf), Fault = 1
         # bo'ladi — bu holda reg2/reg3 qiymat emas, P1/P2 bo'sh qoldiriladi.
-        "ok": raw != NO_RESPONSE,
-        "p1": reg2 / divisor if raw != NO_RESPONSE else None,   # ПР200: reg2 = P1 x 100
-        "p2": reg3 / divisor if raw != NO_RESPONSE else None,   # ПР200: reg3 = P2 x 100
+        "ok": ok,
+        "p1": reg2 / divisor if ok else None,   # ПР200: reg2 = P1 x 100
+        "p2": reg3 / divisor if ok else None,   # ПР200: reg3 = P2 x 100
         "voltage_float": v_float,
         "voltage_float_swapped": v_float_swapped,
         "ac": ac,
@@ -303,6 +307,63 @@ def mx_datetime(dt: _dt.datetime) -> bytes:
     )
 
 
+def controller_task_bytes(task) -> bytes:
+    """ControllerTask (MxSerializer, 9 bayt): Timestamp 7 | taskType u8 | status u8 (doim 1)."""
+    from django.utils import timezone
+    from .models import TASK_NEW
+    return mx_datetime(timezone.localtime(task.created_at)) + bytes([task.task_type, TASK_NEW])
+
+
+def decode_controller_task(body: bytes) -> dict:
+    y, mo, d, h, mi, s = struct.unpack_from("<HBBBBB", body, 0)
+    return {"timestamp": f"{y:04d}-{mo:02d}-{d:02d} {h:02d}:{mi:02d}:{s:02d}",
+            "task_type": body[7], "status": body[8]}
+
+
+def next_task(addr: int):
+    """GET /task/{ADDR}: eng eski bajarilmagan vazifa (berilganlar soni oshiriladi) yoki None."""
+    import logging
+    from django.db import transaction
+    from django.utils import timezone
+    from .models import TASK_MAX_DELIVERIES, TASK_NEW, ControllerTask
+
+    with transaction.atomic():
+        task = (ControllerTask.objects.select_for_update()
+                .filter(controller=addr, status=TASK_NEW, deliveries__lt=TASK_MAX_DELIVERIES)
+                .order_by("created_at", "id").first())
+        if task is None:
+            return None
+        task.deliveries += 1
+        task.delivered_at = timezone.now()
+        task.save(update_fields=["deliveries", "delivered_at", "updated_at"])
+    logging.getLogger("flowlink").info("TASK -> ADDR %s: #%s tur=%s (%s-marta)",
+                                       addr, task.pk, task.task_type, task.deliveries)
+    return task
+
+
+def save_task_status(addr: int, body: bytes):
+    """POST /task/{ADDR}: kontroller vazifa holatini yuboradi (3, 4 yoki 5)."""
+    import logging
+    from .models import TASK_ACCEPTED, TASK_NEW, ControllerTask
+
+    log = logging.getLogger("flowlink")
+    rec = decode_controller_task(body)
+    task = (ControllerTask.objects
+            .filter(controller=addr, task_type=rec["task_type"], deliveries__gt=0,
+                    status__in=[TASK_NEW, TASK_ACCEPTED])
+            .order_by("created_at", "id").first())
+    if task is None:
+        log.warning("TASK <- ADDR %s: tur=%s holat=%s — mos vazifa topilmadi",
+                    addr, rec["task_type"], rec["status"])
+        return None
+    if rec["status"] > task.status:
+        task.status = rec["status"]
+        task.save(update_fields=["status", "updated_at"])
+    log.info("TASK <- ADDR %s: #%s tur=%s holat=%s (%s)", addr, task.pk, task.task_type,
+             rec["status"], task.state)
+    return task
+
+
 def build_response(request, body: bytes):
     """
     (status_code, content_type, response_body: bytes, extra_headers: dict)
@@ -335,8 +396,24 @@ def build_response(request, body: bytes):
             logging.getLogger("flowlink").exception("qurilmalar ro'yxatini berib bo'lmadi")
             status, response_body = 503, b""
     elif method == "GET" and _RE_TASK.match(path):
-        # Vazifa yo'q. 404 xavfsiz: IsOk=False, modem restart bo'lmaydi.
-        status = 404
+        # Vazifa bo'lsa 9 bayt, bo'lmasa 404 (firmware: IsOk=False -> 60 s kutadi, xato emas).
+        task = None
+        try:
+            task = next_task(int(_RE_TASK.match(path).group(1)))
+        except Exception:  # noqa: BLE001 — baza ishlamasa "vazifa yo'q" deymiz
+            import logging
+            logging.getLogger("flowlink").exception("vazifani berib bo'lmadi")
+        if task is None:
+            status = 404
+        else:
+            response_body = controller_task_bytes(task)
+    elif method == "POST" and _RE_TASK.match(path):
+        if len(body) >= 9:
+            try:
+                save_task_status(int(_RE_TASK.match(path).group(1)), body)
+            except Exception:  # noqa: BLE001 — xom tana baribir saqlanadi
+                import logging
+                logging.getLogger("flowlink").exception("vazifa holatini ochib bo'lmadi")
     elif _RE_UPDATE.match(path):
         # Yangilanish yo'q.
         status = 404

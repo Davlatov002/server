@@ -191,3 +191,65 @@ class Reading(models.Model):
         if not self.ok:
             return f"{self.received_at:%Y-%m-%d %H:%M} ID {self.legacy_device_id}: javob yo'q"
         return f"{self.received_at:%Y-%m-%d %H:%M} ID {self.legacy_device_id}: P1={self.p1} P2={self.p2}"
+
+
+# --------------------------------------------------------------------------
+# Vazifalar (masofaviy buyruqlar): GET /task/{ADDR} javobi, 9 bayt
+# (Rtu.Tasks.Controllers.ControllerTask: Timestamp 7 bayt + taskType u8 + status u8).
+# Firmware (Controller::ProcessRtuTasks): status=1 kelsa -> 3 ni POST /task ga yuboradi,
+# bajaradi, keyin 4 (bajarildi) yoki 5 (bajarilmadi). 1-tur (OTA) server tomonda yo'q.
+# --------------------------------------------------------------------------
+TASK_REBOOT, TASK_UPDATE_DEVICES = 2, 3
+TASK_TYPES = [
+    (TASK_UPDATE_DEVICES, "3 — qurilmalar ro'yxatini qayta olish (keyin qayta yuklanadi)"),
+    (TASK_REBOOT, "2 — qayta yuklash"),
+]
+TASK_NEW, TASK_ACCEPTED, TASK_DONE, TASK_FAILED = 1, 3, 4, 5
+TASK_STATUSES = [(TASK_NEW, "yangi"), (TASK_ACCEPTED, "qabul qilindi"),
+                 (TASK_DONE, "bajarildi"), (TASK_FAILED, "bajarilmadi")]
+# Kontroller javob bermasa ham vazifa shuncha martadan ko'p berilmaydi
+# (qayta yuklash buyrug'i cheksiz siklga aylanmasin).
+TASK_MAX_DELIVERIES = 3
+
+
+class ControllerTask(models.Model):
+    """Kontrollerga beriladigan bitta buyruq."""
+
+    created_at = models.DateTimeField("yaratilgan", auto_now_add=True, db_index=True)
+    controller = models.PositiveIntegerField(
+        "kontroller manzili (ADDR)", default=2, validators=_UINT16,
+        help_text="Rtu.Config dagi Address (URL oxiridagi son, masalan /task/2).")
+    task_type = models.PositiveSmallIntegerField("buyruq", choices=TASK_TYPES,
+                                                 default=TASK_UPDATE_DEVICES)
+    status = models.PositiveSmallIntegerField("holati", choices=TASK_STATUSES, default=TASK_NEW)
+    deliveries = models.PositiveSmallIntegerField("necha marta berildi", default=0)
+    delivered_at = models.DateTimeField("oxirgi berilgan", null=True, blank=True)
+    updated_at = models.DateTimeField("o'zgargan", auto_now=True)
+    note = models.CharField("izoh", max_length=200, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "vazifa"
+        verbose_name_plural = "vazifalar (kontrollerga buyruqlar)"
+
+    def __str__(self):
+        return f"#{self.pk} ADDR {self.controller}: {self.get_task_type_display()} — {self.state}"
+
+    @property
+    def pending(self) -> bool:
+        return self.status == TASK_NEW and self.deliveries < TASK_MAX_DELIVERIES
+
+    @property
+    def state(self) -> str:
+        if self.status == TASK_NEW and self.deliveries >= TASK_MAX_DELIVERIES:
+            return f"javob kelmadi ({self.deliveries} marta berildi)"
+        if self.status == TASK_NEW:
+            return "navbatda" if not self.deliveries else f"berildi ({self.deliveries}), javob kutilmoqda"
+        return dict(TASK_STATUSES).get(self.status, f"holat {self.status}")
+
+    def clean(self):
+        same = ControllerTask.objects.filter(controller=self.controller, status=TASK_NEW,
+                                             deliveries__lt=TASK_MAX_DELIVERIES)
+        if self.pk is None and same.exists():
+            raise ValidationError("Bu kontroller uchun bajarilmagan vazifa bor — avval u tugasin "
+                                  "yoki uni o'chiring.")

@@ -277,8 +277,8 @@ Ro'yxat bazada saqlanadi va **admin panelda yoziladi**:
 - Qurilma sahifasining pastida kontrollerga ketadigan javob baytlari (hex) ko'rinadi.
 - Birinchi migratsiya hozirgi ПР200 ni qo'shadi (ID 1, manzil 1, 9600 8N1, 1000 ms).
 
-**O'zgarish qanday kuchga kiradi:** ro'yxatni saqlang va kontrollerni **o'chirib-yoqing**.
-Keyin viewer'da `GET /task/dev/count/2`, `GET /task/dev/2/0` ko'rinadi, taxminan bir daqiqadan
+**O'zgarish qanday kuchga kiradi:** ro'yxatni saqlang va kontrollerni **o'chirib-yoqing**
+yoki **"3 — ro'yxatni qayta olish" vazifasini** yuboring (pastga qarang). Keyin viewer'da `GET /task/dev/count/2`, `GET /task/dev/2/0` ko'rinadi, taxminan bir daqiqadan
 so'ng `POST /instant/2` keladi. Ro'yxat bo'sh bo'lsa, kontroller ishlaydi, lekin hech qaysi
 qurilmani so'roq qilmaydi. Baza javob bermasa, server `503` qaytaradi va kontroller ro'yxatni
 qayta so'raydi.
@@ -289,12 +289,34 @@ qayta so'raydi.
 |---|---|
 | 2 | P1 × 100 (butun son, 16 bit) |
 | 3 | P2 × 100 (butun son, 16 bit) |
-| 0, 1, 4, 5 | 0 |
+| 5 | **16320** (tavsiya) — 4–5 registr float 1.5 bo'ladi: `AC=1`, `Fault=0` |
+| 0, 1, 4 | 0 |
+
+4–5 registr ixtiyoriy: ikkalasi 0 bo'lsa kontroller `AC=0, Fault=1` yuboradi, P1/P2 baribir
+to'g'ri keladi. Lekin 5-registrda 16320 bo'lsa, "ПР200 javob bermadi" holatini
+(`Voltage=-1.0, AC=0, Fault=1` — logda `JAVOB YO'Q`, P1/P2 bo'sh) oddiy o'lchovdan aniq
+ajratish mumkin.
 
 Kelgan qiymatlar: `/__viewer__/` dagi **"Oxirgi o'lchovlar"** jadvali va `/admin/rtu/reading/`;
 logda `INSTANT dev=1 (ПР200) P1=.. P2=..` qatori (`bash flowlink.sh logs app`) va
 `/data/readings.csv` (ko'rish: `docker exec flowlink-app-1 cat /data/readings.csv`; zaxiraga
 ham kiradi).
+
+## Vazifalar (kontrollerga masofaviy buyruq)
+Server kontrollerga o'zi ulana olmaydi: buyruq `GET /task/2` javobida beriladi, kontroller
+uni ~60 soniyada bir so'raydi. Vazifa yo'q bo'lsa javob `404`. Bu odatiy holat, xato emas.
+
+- `/admin/rtu/controllertask/` → **qo'shish**: kontroller manzili (ADDR, odatda 2) va buyruq:
+  - **3 — qurilmalar ro'yxatini qayta olish**: kontroller `/task/dev/...` ni qayta so'raydi,
+    SD kartaga saqlaydi va qayta yuklanadi (ro'yxat o'zgargach o'chirib-yoqish o'rniga);
+  - **2 — qayta yuklash**.
+- Javob 9 bayt (`Timestamp` 7 | `taskType` | `status=1`). Kontroller holatni
+  `POST /task/2` bilan qaytaradi: **3** qabul qildi → **4** bajarildi (yoki **5** bajarilmadi);
+  admin ro'yxatida "holati" ustuni shunga qarab yangilanadi.
+- Xavfsizlik: kontroller 3-holatni yuborgach vazifa qayta berilmaydi; javob umuman kelmasa ham
+  **ko'pi bilan 3 marta** beriladi (qayta yuklash cheksiz siklga aylanmasin). Bir kontrollerga
+  bir vaqtda bitta bajarilmagan vazifa.
+- Firmware yangilash (1-tur, 8880-port, OTA) serverda yo'q: `/update/...` doim `404`.
 
 ## Protokolni ochish (keyingi qadam)
 Bu server **birinchi qadam**: qurilma nima yuborishini ko'rsatadi. Qurilma
