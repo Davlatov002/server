@@ -7,7 +7,8 @@ Firmware (JP2.22.6.26, Rtu.Api) IL kodidan aniqlangan:
         2052 -> task (time, dev/count, dev/N, vazifalar), instant (reboot)
                 GET /task/{addr}  -> 9 baytli vazifa (models.ControllerTask) yoki 404
                 POST /task/{addr} -> kontroller vazifa holatini yuboradi (3/4/5)
-        2082 -> fm, ap, archive, alarm, fb, pro (sarfo'lchagich ma'lumotlari)
+        2082 -> fm, ap, archive, alarm, fb, pro (sarfo'lchagich ma'lumotlari, AutoPilot Pro):
+                /{bo'lim}/{yo'l}/{ID}, ID = qurilmaning server ID'si — rtu/flowmeters.py
         8880 -> update (dasturiy yangilanish)
   - GET  /task/time/{addr}       -> 7 bayt MxSerializer DateTime
   - GET  /task/dev/count/{addr}  -> 1 bayt: sarfo'lchagichlar soni
@@ -31,6 +32,8 @@ import datetime as _dt
 import re
 import struct
 from dataclasses import dataclass, field
+
+from . import flowmeters
 
 
 # --------------------------------------------------------------------------
@@ -417,13 +420,16 @@ def build_response(request, body: bytes):
     elif _RE_UPDATE.match(path):
         # Yangilanish yo'q.
         status = 404
+    elif (fm := flowmeters.handle(method, path, body)) is not None:
+        # 2082-port: fm, archive, alarm, pro (AutoPilot Pro), ap, fb — rtu/flowmeters.py
+        status, response_body = fm
     elif method == "POST" and _RE_INSTANT.match(path) and len(body) >= 21:
         try:
             _save_instant(body)
         except Exception:  # noqa: BLE001 — xom tana baribir saqlanadi
             import logging
             logging.getLogger("flowlink").exception("instant decode xatosi")
-    # Qolgan hammasi (fm, archive, alarm ...): 200 + bo'sh tana.
+    # Qolgan hammasi (masalan, internet skanerlari): 200 + bo'sh tana.
 
     now = _dt.datetime.now(_dt.timezone.utc)
     extra_headers = {

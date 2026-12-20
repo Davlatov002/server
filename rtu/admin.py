@@ -2,7 +2,10 @@ from django.contrib import admin, messages
 from django.urls import reverse
 from django.utils.html import format_html
 
-from .models import TASK_UPDATE_DEVICES, ControllerTask, Device, RawRequest, Reading
+import json
+
+from .models import (TASK_UPDATE_DEVICES, ArchiveRecord, ControllerTask, Device,
+                     FlowmeterInstant, FlowmeterMessage, RawRequest, Reading)
 from . import protocol
 
 
@@ -82,7 +85,7 @@ class DeviceAdmin(admin.ModelAdmin):
     readonly_fields = ("descriptor_view",)
     fieldsets = (
         (None, {"fields": ("name", "enabled", "position", "legacy_id")}),
-        ("RS-485 / Modbus (ПР200 dagi sozlamalar bilan bir xil bo'lsin)", {
+        ("RS-485 liniyasi (qurilmadagi sozlamalar bilan bir xil bo'lsin)", {
             "fields": ("type", "address", "baud", "databits", "parity", "stopbits",
                        "timeout_ms", "divisor"),
         }),
@@ -160,3 +163,54 @@ class ControllerTaskAdmin(admin.ModelAdmin):
             self.message_user(request, "Vazifa navbatga qo'yildi. Kontroller uni ~60 soniyada "
                               "GET /task/{} orqali oladi; holati shu yerda yangilanadi."
                               .format(obj.controller), messages.SUCCESS)
+
+
+class _ReadOnlyAdmin(admin.ModelAdmin):
+    """Kontrollerdan keladigan yozuvlar: qo'lda qo'shilmaydi va tahrirlanmaydi."""
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(FlowmeterInstant)
+class FlowmeterInstantAdmin(_ReadOnlyAdmin):
+    list_display = ("received_at", "device", "legacy_device_id", "timestamp", "pressure",
+                    "differential_pressure", "temperature", "current_flow", "today_flow",
+                    "yesterday_flow", "voltage")
+    list_filter = ("device", "received_at")
+    date_hierarchy = "received_at"
+
+
+@admin.register(ArchiveRecord)
+class ArchiveRecordAdmin(_ReadOnlyAdmin):
+    list_display = ("timestamp", "kind", "device", "legacy_device_id", "volume", "pressure",
+                    "differential_pressure", "temperature", "flow_time", "received_at")
+    list_filter = ("kind", "device")
+    search_fields = ("timestamp", "pointer")
+
+
+@admin.register(FlowmeterMessage)
+class FlowmeterMessageAdmin(_ReadOnlyAdmin):
+    list_display = ("received_at", "kind", "device", "legacy_device_id", "summary")
+    list_filter = ("kind", "device")
+    exclude = ("body",)
+    readonly_fields = ("received_at", "kind", "device", "legacy_device_id", "data_view", "body_view")
+
+    @admin.display(description="qiymatlar")
+    def summary(self, obj):
+        text = ", ".join(f"{k}={v}" for k, v in (obj.data or {}).items()
+                         if k not in ("timestamp_rtc",))
+        return text[:160] + ("…" if len(text) > 160 else "")
+
+    @admin.display(description="ochilgan qiymatlar")
+    def data_view(self, obj):
+        return format_html("<pre style='font-size:12px'>{}</pre>",
+                           json.dumps(obj.data, ensure_ascii=False, indent=2))
+
+    @admin.display(description="xom tana (hex)")
+    def body_view(self, obj):
+        return format_html("<pre style='font-size:12px'>{}</pre>",
+                           protocol.hexdump(bytes(obj.body or b""), limit=2048))

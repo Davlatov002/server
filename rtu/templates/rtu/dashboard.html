@@ -32,7 +32,7 @@
     o'zgartirgandan keyin uni o'chirib-yoqing.</p>
   <table>
     <tr>
-      <th>Tartib</th><th>Nomi</th><th>Holat</th><th>Server ID</th><th>Turi</th><th>Modbus manzili</th>
+      <th>Tartib</th><th>Nomi</th><th>Holat</th><th>Server ID</th><th>Turi</th><th>Manzil</th>
       <th>Port</th><th>Javob kutish</th><th>Bo'luvchi</th>
     </tr>
     {% for d in devices %}
@@ -41,7 +41,7 @@
       <td><a href="/admin/rtu/device/{{ d.pk }}/change/">{{ d.name }}</a></td>
       <td>{% if d.enabled %}<span class="pill">yoqilgan</span>{% else %}<span class="pill bad">o'chirilgan</span>{% endif %}</td>
       <td>{{ d.legacy_id }}</td>
-      <td>{{ d.type }}</td>
+      <td>{{ d.get_type_display|truncatechars:22 }}</td>
       <td>{{ d.address }}</td>
       <td>{{ d.serial_summary }}</td>
       <td>{{ d.timeout_ms }} ms</td>
@@ -71,6 +71,56 @@
     <tr><td colspan="8" class="muted">Hali o'lchov kelmagan. Kontroller ro'yxatni olgach, taxminan bir daqiqada birinchisi keladi.</td></tr>
     {% endfor %}
   </table>
+
+  {% if fm_instants or fm_archive or fm_messages %}
+  <h2>Sarfo'lchagich (AutoPilot Pro) — oniy qiymatlar (POST /fm/instant/ID)
+    <a class="btn" href="/admin/rtu/flowmeterinstant/">hammasi</a></h2>
+  <table>
+    <tr><th>Server vaqti</th><th>Qurilma</th><th>Qurilma vaqti</th><th>P</th><th>DP</th><th>T</th>
+      <th>Joriy sarf</th><th>Bugun</th><th>Kecha</th><th>U</th></tr>
+    {% for r in fm_instants %}
+    <tr>
+      <td>{{ r.received_at|date:"H:i:s d/m" }}</td>
+      <td>{% if r.device %}{{ r.device.name }}{% else %}<span class="pill bad">ID {{ r.legacy_device_id }} ro'yxatda yo'q</span>{% endif %}</td>
+      <td>{{ r.timestamp }}</td><td><b>{{ r.pressure }}</b></td><td><b>{{ r.differential_pressure }}</b></td>
+      <td><b>{{ r.temperature }}</b></td><td><b>{{ r.current_flow }}</b></td><td>{{ r.today_flow }}</td>
+      <td>{{ r.yesterday_flow }}</td><td>{{ r.voltage }}</td>
+    </tr>
+    {% empty %}
+    <tr><td colspan="10" class="muted">Hali kelmagan (har 5 daqiqada keladi).</td></tr>
+    {% endfor %}
+  </table>
+
+  <h2>Arxiv (POST /archive/ha|da/ID) <a class="btn" href="/admin/rtu/archiverecord/">hammasi</a></h2>
+  <table>
+    <tr><th>Qurilma vaqti</th><th>Arxiv</th><th>Qurilma</th><th>Hajm</th><th>P</th><th>DP</th><th>T</th><th>Sarf vaqti</th><th>Server vaqti</th></tr>
+    {% for r in fm_archive %}
+    <tr>
+      <td>{{ r.timestamp }}</td><td>{{ r.get_kind_display }}</td>
+      <td>{% if r.device %}{{ r.device.name }}{% else %}ID {{ r.legacy_device_id }}{% endif %}</td>
+      <td><b>{{ r.volume }}</b></td><td>{{ r.pressure }}</td><td>{{ r.differential_pressure }}</td>
+      <td>{{ r.temperature }}</td><td>{{ r.flow_time }}</td><td>{{ r.received_at|date:"H:i:s d/m" }}</td>
+    </tr>
+    {% empty %}
+    <tr><td colspan="9" class="muted">Hali kelmagan (soatlik — har 10 daqiqada tekshiriladi).</td></tr>
+    {% endfor %}
+  </table>
+
+  <h2>Sozlamalar, gaz tarkibi, avariyalar <a class="btn" href="/admin/rtu/flowmetermessage/">hammasi</a></h2>
+  <table>
+    <tr><th>Server vaqti</th><th>Turi</th><th>Qurilma</th><th>Qiymatlar</th></tr>
+    {% for m in fm_messages %}
+    <tr>
+      <td>{{ m.received_at|date:"H:i:s d/m" }}</td>
+      <td>{% if m.kind == "alarm" %}<span class="pill bad">avariya</span>{% else %}{{ m.kind }}{% endif %}</td>
+      <td>{% if m.device %}{{ m.device.name }}{% else %}ID {{ m.legacy_device_id }}{% endif %}</td>
+      <td><a href="/admin/rtu/flowmetermessage/{{ m.pk }}/change/">{% for k, v in m.data.items %}{{ k }}={{ v }}{% if not forloop.last %}, {% endif %}{% endfor %}</a></td>
+    </tr>
+    {% empty %}
+    <tr><td colspan="4" class="muted">Hali kelmagan.</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
 
   <h2>Kelgan so'rovlar</h2>
   <p class="muted">Jami ko'rsatilgan: {{ requests|length }} ta (oxirgi 200). Admin: <a href="/admin/">/admin/</a></p>

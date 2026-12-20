@@ -8,7 +8,7 @@ from django.http import HttpResponse
 from django.shortcuts import render, get_object_or_404
 from django.views.decorators.csrf import csrf_exempt
 
-from .models import Device, RawRequest, Reading
+from .models import ArchiveRecord, Device, FlowmeterInstant, FlowmeterMessage, RawRequest, Reading
 from . import protocol
 
 log = logging.getLogger("flowlink")
@@ -153,6 +153,10 @@ def dashboard(request):
         "requests": requests,
         "devices": Device.objects.all(),
         "readings": Reading.objects.select_related("device")[:20],
+        # AutoPilot Pro (2082-port)
+        "fm_instants": FlowmeterInstant.objects.select_related("device")[:10],
+        "fm_archive": ArchiveRecord.objects.select_related("device").order_by("-received_at", "-id")[:10],
+        "fm_messages": FlowmeterMessage.objects.select_related("device").defer("body")[:10],
     })
 
 

@@ -440,6 +440,101 @@ class ControllerTaskTests(TempCapturesMixin, TestCase):
         self.assertContains(self.client.get("/admin/rtu/controllertask/"), "navbatda")
 
 
+def _mx_dt(y, mo, d, h=0, mi=0, s=0):
+    import struct
+    return struct.pack("<HBBBBB", y, mo, d, h, mi, s)
+
+
+def _mx_f(*vals):
+    import struct
+    return b"".join(struct.pack("<f", v) for v in vals)
+
+
+def _mx_str(text):
+    import struct
+    return struct.pack("<i", len(text)) + text.encode("utf-16-le")
+
+
+@override_settings(STORAGES=PLAIN_STORAGES)
+class AutoPilotProTests(TempCapturesMixin, TestCase):
+    """2082-port: firmware AutoPilotProDriver / FlowmeterDriver xatti-harakati bo'yicha."""
+
+    def setUp(self):
+        self.dev = Device.objects.create(name="AutoPilot Pro", type=1, address=1, legacy_id=5)
+
+    def post(self, path, body):
+        return self.client.post(path, data=body, content_type="application/octet-stream")
+
+    def test_instant_is_decoded_and_shown(self):
+        from .models import FlowmeterInstant
+        body = (_mx_dt(2026, 12, 20, 14, 0, 5) + _mx_dt(2026, 12, 20, 13, 59, 58)
+                + _mx_f(5.25, 120.5, 18.75, 1520.25, 830.5, 36500.0, 13.2))
+        self.assertEqual(len(body), 42)                       # Rtu.Models.Flowmeters.Instant
+        resp = self.post("/fm/instant/5", body)
+        self.assertEqual((resp.status_code, resp["Content-Length"]), (200, "0"))
+        r = FlowmeterInstant.objects.get()
+        self.assertEqual((r.device, r.timestamp, r.pressure, r.differential_pressure, r.temperature,
+                          r.current_flow, r.yesterday_flow, r.voltage),
+                         (self.dev, "2026-12-20 13:59:58", 5.25, 120.5, 18.75, 1520.25, 36500.0, 13.2))
+        User.objects.create_superuser("root", password="pw")
+        self.client.login(username="root", password="pw")
+        self.assertContains(self.client.get("/__viewer__/"), "<b>1520.25</b>", html=False)
+
+    def test_config_get_returns_last_posted_body(self):
+        from .models import FlowmeterMessage
+        self.assertEqual(self.client.get("/pro/cfg/5").status_code, 404)   # -> kontroller POST qiladi
+        body = (_mx_dt(2026, 12, 1) + _mx_dt(2026, 12, 20, 14) + _mx_str("GRS-1") + _mx_str("A77")
+                + _mx_f(7.0) + bytes([8]) + _mx_f(100.0, 50.0, 101.325, 20.0, 0.5, 98.0, 0, 0, 0.03)
+                + bytes([1, 0, 1, 2, 3, 0, 0, 0]) + _mx_f(2.5))
+        self.assertEqual(self.post("/pro/cfg/5", body).status_code, 200)
+        data = FlowmeterMessage.objects.get(kind="pro/cfg").data
+        self.assertEqual((data["meter_name"], data["meter_number"], data["contract_hour"],
+                          data["base_pressure"], data["fpv_calculation_method"]),
+                         ("GRS-1", "A77", 8, 101.325, 3))
+        resp = self.client.get("/pro/cfg/5")                   # endi solishtirish uchun qaytadi
+        self.assertEqual((resp.status_code, resp.content), (200, body))
+        self.assertEqual(self.client.get("/pro/cfg/6").status_code, 404)   # boshqa qurilma
+
+    def test_archive_pointer_protocol(self):
+        from .models import ArchiveRecord
+        self.assertEqual(self.client.get("/archive/hap/5").status_code, 404)
+        self.post("/archive/hap/5", b"\0\0\0\0")                  # kontroller: PostHAP(id, 0)
+        self.assertEqual(self.client.get("/archive/hap/5").content, b"\0\0\0\0")
+        rec = lambda ts, v, ptr: _mx_dt(*ts) + _mx_f(v, 5.1, 110.0, 18.0, 60.0) + _mx_str(ptr)
+        self.post("/archive/ha/5", rec((2026, 12, 20, 12), 61.5, "0A0B0C01"))
+        self.post("/archive/ha/5", rec((2026, 12, 20, 13), 62.0, "0A0B0C02"))
+        resp = self.client.get("/archive/hap/5")              # oxirgi yozuvning xom baytlari
+        self.assertEqual((resp.status_code, resp.content), (200, bytes.fromhex("0A0B0C02")))
+        self.post("/archive/ha/5", rec((2026, 12, 20, 13), 62.0, "0A0B0C02"))   # takror
+        self.assertEqual(ArchiveRecord.objects.filter(kind="H").count(), 2)
+        self.assertEqual(self.client.get("/archive/dap/5").status_code, 404)   # kunlik alohida
+        last = ArchiveRecord.objects.first()
+        self.assertEqual((last.timestamp, last.volume, last.device), ("2026-12-20 13:00:00", 62.0, self.dev))
+
+    def test_alarm_and_bad_bodies(self):
+        from .models import FlowmeterInstant, FlowmeterMessage
+        with self.assertLogs("flowlink", level="WARNING") as logs:
+            self.post("/alarm/5", _mx_dt(2026, 12, 20, 14, 5) + bytes([1]))
+        self.assertTrue(any("aloqa uzildi" in m for m in logs.output))
+        self.assertEqual(FlowmeterMessage.objects.get(kind="alarm").data["alarm_type"], 1)
+        with self.assertLogs("flowlink", level="ERROR"):
+            self.assertEqual(self.post("/fm/instant/5", b"\x01\x02").status_code, 200)
+        self.assertFalse(FlowmeterInstant.objects.exists())
+        self.assertEqual(self.client.get("/fm/gc/5").status_code, 404)
+        self.assertEqual(self.client.get("/ap/ea/5").status_code, 404)
+
+    def test_admin_rules_for_autopilot_pro(self):
+        from django.core.exceptions import ValidationError
+        d = Device(name="x", type=1, address=300, legacy_id=9, username="123456789")
+        with self.assertRaises(ValidationError) as cm:
+            d.full_clean()
+        self.assertEqual(set(cm.exception.message_dict) >= {"address", "username"}, True)
+        d = dict(self.dev.as_protocol_dict(), username="user", password="pass1234")
+        parsed = DeviceProtocolTests._firmware_from_bytes(protocol.device_descriptor(d))
+        self.assertEqual((parsed["type"], parsed["username"], parsed["password"]),
+                         (1, "user", "pass1234"))
+
+
 class EnsureSuperuserTests(TestCase):
     def _run(self, **env):
         from io import StringIO

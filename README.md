@@ -302,6 +302,38 @@ logda `INSTANT dev=1 (ПР200) P1=.. P2=..` qatori (`bash flowlink.sh logs app`)
 `/data/readings.csv` (ko'rish: `docker exec flowlink-app-1 cat /data/readings.csv`; zaxiraga
 ham kiradi).
 
+## AutoPilot Pro (Thermo) — 2082-port
+Firmware AutoPilot Pro ni o'zi so'roq qiladi (Thermo protokoli) va natijani **2082-portga**
+yuboradi. Server javoblari firmware kodidan (`AutoPilotProDriver`) olingan; qurilmaga **hech
+narsa yozilmaydi**, GET javoblari faqat "o'zgarganmi" solishtiruvi uchun.
+
+**Ulash:** `/admin/rtu/device/add/` → turi **1 — AutoPilot Pro**, manzil = AutoPilot Pro dagi
+manzil (1..255), tezlik/8N1 qurilmadagidek, server ID noyob. Login/parol (8 belgigacha) faqat
+qurilmaga qiymat yozishda kerak — odatda `-`. GroupEx = 255 bo'lsa `fm/cfg` va `fm/gc`
+yuborilmaydi. Keyin kontrollerni o'chirib-yoqing yoki "3 — ro'yxatni qayta olish" vazifasini
+yuboring.
+
+URL oxiridagi son — qurilmaning **server ID**si (kontroller manzili emas):
+
+| So'rov | Tana | Davriylik | Server javobi |
+|---|---|---|---|
+| `POST /fm/instant/ID` | vaqt, P, DP, T, joriy sarf, bugungi/kechagi hajm, U (42 bayt) | 5 daqiqa | 200 |
+| `GET /fm/cfg/ID`, `/fm/gc/ID`, `/pro/cfg/ID`, `/pro/eu/ID` | — | ishga tushganda | oxirgi kelgan tana yoki 404 |
+| `POST` o'sha yo'llar | sozlama, gaz tarkibi, Pro sozlamasi, o'lchov birliklari | o'zgarganda (har 2 daq. tekshiradi) | 200 |
+| `GET /archive/hap/ID` (`dap` — kunlik) | — | 10 daq. (kunlik — 1 soat) | oxirgi arxiv yozuvining xom baytlari, yo'q bo'lsa 404 |
+| `POST /archive/ha/ID` (`da`) | vaqt, hajm, P, DP, T, sarf vaqti, Pointer | yangi yozuvlar | 200 |
+| `POST /alarm/ID` | vaqt + tur (1 aloqa uzildi, 2 tiklandi) | hodisada | 200 |
+
+Arxiv: birinchi ulanishda `GET hap` → 404 → kontroller `POST hap` yuboradi; keyingi siklda
+oxirgi **48 ta** yozuvni (2 kun) yuboradi, keyin faqat yangilarini. Server qaysi yozuv
+oxirgisi ekanini eslab qoladi, takror kelganlar qayta yozilmaydi.
+
+Ko'rish: `/__viewer__/` dagi "Sarfo'lchagich" jadvallari, `/admin/rtu/flowmeterinstant/`,
+`/admin/rtu/archiverecord/`, `/admin/rtu/flowmetermessage/`; log:
+`bash flowlink.sh logs app | grep -E "FM|ARCHIVE|ALARM"`. Qiymatlar AutoPilot Pro da
+sozlangan o'lchov birliklarida keladi (`pro/eu` kodlari). `pro/cal/dp` bu firmware'da
+yuborilmaydi.
+
 ## Vazifalar (kontrollerga masofaviy buyruq)
 Server kontrollerga o'zi ulana olmaydi: buyruq `GET /task/2` javobida beriladi, kontroller
 uni ~60 soniyada bir so'raydi. Vazifa yo'q bo'lsa javob `404`. Bu odatiy holat, xato emas.

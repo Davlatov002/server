@@ -57,9 +57,10 @@ class RawRequest(models.Model):
 # yoqilganda oladi: o'zgarishdan keyin uni o'chirib-yoqing.
 # --------------------------------------------------------------------------
 TYPE_PS = 255
+TYPE_AUTOPILOT_PRO = 1
 DEVICE_TYPES = [
     (TYPE_PS, "255 — PS (Modbus RTU, func 03, reg 0..5) — ПР200 uchun"),
-    (1, "1 — AutoPilot Pro"),
+    (TYPE_AUTOPILOT_PRO, "1 — AutoPilot Pro (Thermo; ma'lumot 2082-portga: fm, archive, pro, alarm)"),
     (2, "2 — AutoPilot"),
     (4, "4 — FloBoss 103"),
     (5, "5 — FloBoss 107"),
@@ -103,8 +104,9 @@ class Device(models.Model):
 
     type = models.PositiveIntegerField("turi", choices=DEVICE_TYPES, default=TYPE_PS)
     address = models.PositiveIntegerField(
-        "Modbus manzili", default=1, validators=_UINT16,
-        help_text="ПР200 dagi slave manzil bilan bir xil bo'lsin (1..247).")
+        "qurilma manzili", default=1, validators=_UINT16,
+        help_text="PS/ПР200: Modbus slave manzili (1..247). AutoPilot Pro: qurilmadagi "
+                  "Thermo protokol manzili (1..255).")
     baud = models.PositiveIntegerField("tezlik", choices=BAUD_RATES, default=9600)
     databits = models.PositiveSmallIntegerField("ma'lumot bitlari", choices=DATA_BITS, default=8)
     parity = models.PositiveSmallIntegerField("juftlik", choices=PARITIES, default=0)
@@ -114,20 +116,24 @@ class Device(models.Model):
         validators=[MinValueValidator(50), MaxValueValidator(60000)])
     divisor = models.PositiveIntegerField(
         "bo'luvchi", default=100, validators=[MinValueValidator(1)],
-        help_text="P1 = reg2 / bo'luvchi, P2 = reg3 / bo'luvchi. ПР200: 100.")
+        help_text="Faqat PS turi: P1 = reg2 / bo'luvchi, P2 = reg3 / bo'luvchi. ПР200: 100.")
 
     address_ex = models.PositiveIntegerField(
         "AddressEx", default=0, validators=_UINT16,
         help_text=f"{RESERVED_ADDRESS_EX} bo'lmasin: bu plataning o'z kuchlanishi.")
     group = models.PositiveIntegerField("Group", default=0, validators=_UINT16)
-    group_ex = models.PositiveIntegerField("GroupEx", default=0, validators=_UINT16)
+    group_ex = models.PositiveIntegerField(
+        "GroupEx", default=0, validators=_UINT16,
+        help_text="Sarfo'lchagichlarda 255 = fm/cfg va fm/gc (sozlama, gaz tarkibi) yuborilmaydi.")
     handshake = models.PositiveSmallIntegerField("Handshake", choices=HANDSHAKES, default=0)
     username = models.CharField(
         "login", max_length=100, default="-", validators=[_ascii],
-        help_text="Bo'sh bo'lmasin (firmware bo'sh satrda yiqiladi). PS turi ishlatmaydi.")
+        help_text="Bo'sh bo'lmasin (firmware bo'sh satrda yiqiladi). PS turi ishlatmaydi. "
+                  "AutoPilot Pro: qurilma logini (8 belgigacha) — faqat qurilmaga qiymat "
+                  "yozishda kerak, o'qish uchun emas.")
     password = models.CharField(
         "parol", max_length=255, default="-", validators=[_ascii],
-        help_text="Bo'sh bo'lmasin. PS turi ishlatmaydi.")
+        help_text="Bo'sh bo'lmasin. PS turi ishlatmaydi. AutoPilot Pro: 8 belgigacha.")
 
     class Meta:
         ordering = ["position", "id"]
@@ -145,6 +151,13 @@ class Device(models.Model):
         errors = {}
         if self.type == TYPE_PS and not 1 <= (self.address or 0) <= 247:
             errors["address"] = "Modbus RTU manzili 1..247 oralig'ida bo'ladi."
+        if self.type == TYPE_AUTOPILOT_PRO:
+            # Firmware: new AutoPilotPro(port, (byte)Address); Login() 8 baytgacha to'ldiradi.
+            if not 1 <= (self.address or 0) <= 255:
+                errors["address"] = "AutoPilot Pro manzili 1..255 (1 bayt)."
+            for f in ("username", "password"):
+                if len(getattr(self, f) or "") > 8:
+                    errors[f] = "AutoPilot Pro uchun 8 belgidan oshmasin."
         if self.address_ex == RESERVED_ADDRESS_EX:
             errors["address_ex"] = (f"{RESERVED_ADDRESS_EX} band: kontroller bu bilan "
                                     "plataning o'z kuchlanishini o'qiydi.")
@@ -253,3 +266,93 @@ class ControllerTask(models.Model):
         if self.pk is None and same.exists():
             raise ValidationError("Bu kontroller uchun bajarilmagan vazifa bor — avval u tugasin "
                                   "yoki uni o'chiring.")
+
+
+# --------------------------------------------------------------------------
+# Sarfo'lchagichlar (AutoPilot Pro va boshqalar): 2082-port.
+# URL oxiridagi son — qurilmaning "server ID"si (Device.legacy_id), kontroller manzili EMAS.
+# Tanalar MxSerializer formatida; maydonlar firmware'dagi Rtu.Models.* turlaridan
+# (rtu/flowmeters.py dagi SCHEMAS).
+# --------------------------------------------------------------------------
+class FlowmeterInstant(models.Model):
+    """POST /fm/instant/{ID} — oniy qiymatlar (AutoPilot Pro: har 5 daqiqada)."""
+
+    received_at = models.DateTimeField("server vaqti", auto_now_add=True, db_index=True)
+    device = models.ForeignKey(Device, verbose_name="qurilma", null=True, blank=True,
+                               on_delete=models.SET_NULL, related_name="instants")
+    legacy_device_id = models.IntegerField("server ID", db_index=True)
+    timestamp = models.CharField("qurilma vaqti", max_length=19, blank=True)
+    timestamp_rtc = models.CharField("kontroller vaqti", max_length=19, blank=True)
+    pressure = models.FloatField("bosim (P)", null=True, blank=True)
+    differential_pressure = models.FloatField("bosim farqi (DP)", null=True, blank=True)
+    temperature = models.FloatField("harorat (T)", null=True, blank=True)
+    current_flow = models.FloatField("joriy sarf", null=True, blank=True)
+    today_flow = models.FloatField("bugungi hajm", null=True, blank=True)
+    yesterday_flow = models.FloatField("kechagi hajm", null=True, blank=True)
+    voltage = models.FloatField("kuchlanish", null=True, blank=True)
+    raw_hex = models.TextField("xom tana (hex)", blank=True)
+
+    class Meta:
+        ordering = ["-received_at", "-id"]
+        verbose_name = "oniy qiymat"
+        verbose_name_plural = "sarfo'lchagich: oniy qiymatlar (fm/instant)"
+
+    def __str__(self):
+        return f"ID {self.legacy_device_id} {self.timestamp}: Q={self.current_flow}"
+
+
+ARCHIVE_HOURLY, ARCHIVE_DAILY = "H", "D"
+ARCHIVE_KINDS = [(ARCHIVE_HOURLY, "soatlik"), (ARCHIVE_DAILY, "kunlik")]
+
+
+class ArchiveRecord(models.Model):
+    """POST /archive/ha|da/{ID} — arxiv yozuvi. pointer = qurilmadagi yozuvning xom baytlari (hex)."""
+
+    received_at = models.DateTimeField("server vaqti", auto_now_add=True, db_index=True)
+    last_seen = models.DateTimeField("oxirgi marta kelgan", db_index=True)
+    device = models.ForeignKey(Device, verbose_name="qurilma", null=True, blank=True,
+                               on_delete=models.SET_NULL, related_name="archive_records")
+    legacy_device_id = models.IntegerField("server ID")
+    kind = models.CharField("arxiv", max_length=1, choices=ARCHIVE_KINDS)
+    timestamp = models.CharField("qurilma vaqti", max_length=19, blank=True)
+    volume = models.FloatField("hajm", null=True, blank=True)
+    pressure = models.FloatField("bosim (P)", null=True, blank=True)
+    differential_pressure = models.FloatField("bosim farqi (DP)", null=True, blank=True)
+    temperature = models.FloatField("harorat (T)", null=True, blank=True)
+    flow_time = models.FloatField("sarf vaqti", null=True, blank=True)
+    pointer = models.CharField("ko'rsatkich (hex)", max_length=1024)
+    raw_hex = models.TextField("xom tana (hex)", blank=True)
+
+    class Meta:
+        ordering = ["-last_seen", "-id"]
+        verbose_name = "arxiv yozuvi"
+        verbose_name_plural = "sarfo'lchagich: soatlik / kunlik arxiv"
+        constraints = [models.UniqueConstraint(fields=["legacy_device_id", "kind", "pointer"],
+                                               name="uniq_archive_pointer")]
+
+    def __str__(self):
+        return f"ID {self.legacy_device_id} {self.get_kind_display()} {self.timestamp}: V={self.volume}"
+
+
+class FlowmeterMessage(models.Model):
+    """2082-portdagi boshqa tanalar: fm/cfg, fm/gc, pro/cfg, pro/eu, alarm, archive/hap ...
+
+    Har bir turning OXIRGI tanasi GET so'roviga javob sifatida qaytariladi (kontroller
+    o'zidagi qiymat bilan solishtiradi va o'zgargandagina qayta yuboradi).
+    """
+
+    received_at = models.DateTimeField("server vaqti", auto_now_add=True, db_index=True)
+    device = models.ForeignKey(Device, verbose_name="qurilma", null=True, blank=True,
+                               on_delete=models.SET_NULL, related_name="flowmeter_messages")
+    legacy_device_id = models.IntegerField("server ID")
+    kind = models.CharField("turi", max_length=64, db_index=True)
+    data = models.JSONField("ochilgan qiymatlar", default=dict, blank=True)
+    body = models.BinaryField("xom tana", blank=True)
+
+    class Meta:
+        ordering = ["-received_at", "-id"]
+        verbose_name = "sarfo'lchagich xabari"
+        verbose_name_plural = "sarfo'lchagich: sozlamalar, gaz tarkibi, avariyalar"
+
+    def __str__(self):
+        return f"ID {self.legacy_device_id} {self.kind} {self.received_at:%Y-%m-%d %H:%M}"
