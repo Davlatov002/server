@@ -4,7 +4,7 @@ from pathlib import Path
 from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
 
-from .models import RawRequest
+from .models import Device, RawRequest, Reading
 from . import protocol
 
 
@@ -190,7 +190,7 @@ class DeviceProtocolTests(TempCapturesMixin, TestCase):
 
     def test_device_count_is_one_byte(self):
         resp = self._get("/task/dev/count/2")
-        self.assertEqual((resp.status_code, resp.content), (200, bytes([len(protocol.DEVICES)])))
+        self.assertEqual((resp.status_code, resp.content), (200, bytes([1])))
 
     @staticmethod
     def _firmware_from_bytes(buf, off=0):
@@ -216,19 +216,19 @@ class DeviceProtocolTests(TempCapturesMixin, TestCase):
         resp = self._get("/task/dev/2/0")
         self.assertEqual(resp.status_code, 200)
         parsed = self._firmware_from_bytes(resp.content)
-        d = protocol.DEVICES[0]
+        d = protocol.active_devices()[0]
         for key in ("id", "type", "address", "baud", "databits", "stopbits", "parity", "timeout_ms"):
             self.assertEqual(parsed[key], d[key], key)
         self.assertTrue(parsed["username"] and parsed["password"])
-        self.assertEqual(self._get(f"/task/dev/2/{len(protocol.DEVICES)}").status_code, 404)
+        self.assertEqual(self._get("/task/dev/2/1").status_code, 404)
 
     def test_descriptor_long_credentials_and_old_bug(self):
-        d = dict(protocol.DEVICES[0], username="admin", password="secret")
+        d = dict(protocol.active_devices()[0], username="admin", password="secret")
         parsed = self._firmware_from_bytes(protocol.device_descriptor(d))
         self.assertEqual((parsed["username"], parsed["password"]), ("admin", "secret"))
         # Eski 28 baytli tavsif (login uzunligi 0) firmware'da yiqilardi — shu xato qaytmasin.
         import struct
-        old = protocol.device_descriptor(protocol.DEVICES[0])[:26] + b"\0\0"
+        old = protocol.device_descriptor(protocol.active_devices()[0])[:26] + b"\0\0"
         with self.assertRaises(AttributeError):
             self._firmware_from_bytes(old)
 
@@ -250,6 +250,9 @@ class DeviceProtocolTests(TempCapturesMixin, TestCase):
         self.assertEqual((rows[0]["p1"], rows[0]["p2"], rows[0]["device_id"]), ("62.65", "167.42", "1"))
         self.assertEqual(rows[0]["rtu_time"], "2026-12-20 01:30:00")
         self.assertEqual(RawRequest.objects.get(path="/instant/2").body_size, 43)
+        reading = Reading.objects.get()
+        self.assertEqual((reading.p1, reading.p2, reading.ok), (62.65, 167.42, True))
+        self.assertEqual(reading.device, Device.objects.get(legacy_id=1))
 
     def test_real_instant_without_modbus_reply(self):
         """Haqiqiy qurilmadan kelgan 39 bayt (#3069): ПР200 javob bermagan -> -1.0, Fault=1."""
@@ -301,6 +304,97 @@ class DeviceProtocolTests(TempCapturesMixin, TestCase):
         self.assertEqual(len(bytes(recs["/task/time/2"].response_body)), 7)
         self.assertEqual(recs["/task/2"].response_status, 404)
 
+
+
+@override_settings(STORAGES=PLAIN_STORAGES)
+class DeviceListTests(TempCapturesMixin, TestCase):
+    """Ro'yxat admin paneldan yoziladi va kontrollerga /task/dev/... orqali yuboriladi."""
+
+    parse = staticmethod(DeviceProtocolTests._firmware_from_bytes)
+
+    def setUp(self):
+        User.objects.create_superuser("root", password="pw")
+        self.client.login(username="root", password="pw")
+
+    def _form(self, **over):
+        data = {"name": "ПР200 #2", "enabled": "on", "position": "1", "legacy_id": "2",
+                "type": "255", "address": "5", "baud": "19200", "databits": "8",
+                "parity": "2", "stopbits": "1", "timeout_ms": "500", "divisor": "10",
+                "address_ex": "0", "group": "0", "group_ex": "0", "handshake": "0",
+                "username": "-", "password": "-"}
+        data.update(over)
+        return data
+
+    def test_migration_seeds_current_pr200(self):
+        d = Device.objects.get()
+        self.assertEqual((d.legacy_id, d.type, d.address, d.serial_summary, d.timeout_ms),
+                         (1, 255, 1, "9600 8N1", 1000))
+
+    def test_device_added_in_admin_is_sent_to_controller(self):
+        resp = self.client.post("/admin/rtu/device/add/", self._form(), follow=True)
+        self.assertContains(resp, "o&#x27;chirib-yoqing")
+        self.assertEqual(self.client.get("/task/dev/count/2").content, bytes([2]))
+        parsed = self.parse(self.client.get("/task/dev/2/1").content)
+        self.assertEqual(
+            (parsed["id"], parsed["address"], parsed["baud"], parsed["parity"], parsed["timeout_ms"]),
+            (2, 5, 19200, 2, 500))
+        self.assertEqual(self.client.get("/task/dev/2/2").status_code, 404)
+
+    def test_disabled_and_order(self):
+        Device.objects.create(name="B", legacy_id=7, address=7, position=0)
+        Device.objects.filter(legacy_id=1).update(position=5)
+        self.assertEqual(self.parse(self.client.get("/task/dev/2/0").content)["id"], 7)
+        Device.objects.update(enabled=False)
+        self.assertEqual(self.client.get("/task/dev/count/2").content, bytes([0]))
+        self.assertEqual(self.client.get("/task/dev/2/0").status_code, 404)
+
+    def test_admin_rejects_values_controller_cannot_use(self):
+        for field, value in (("address", "0"), ("address", "300"), ("address_ex", "33"),
+                             ("username", ""), ("password", "parol’"), ("timeout_ms", "0"),
+                             ("legacy_id", "1")):
+            resp = self.client.post("/admin/rtu/device/add/", self._form(**{field: value}))
+            self.assertEqual(resp.status_code, 200, field)
+            self.assertTrue(resp.context["adminform"].form.errors.get(field), (field, value))
+        self.assertEqual(Device.objects.count(), 1)
+
+    def test_admin_pages_and_descriptor_preview(self):
+        d = Device.objects.get()
+        self.assertEqual(self.client.get("/admin/rtu/device/").status_code, 200)
+        self.assertEqual(self.client.get("/admin/rtu/device/add/").status_code, 200)
+        resp = self.client.get(f"/admin/rtu/device/{d.pk}/change/")
+        self.assertContains(resp, "30 bayt")
+        self.assertEqual(self.client.get("/admin/rtu/reading/").status_code, 200)
+
+    def test_divisor_and_unknown_device_id(self):
+        Device.objects.create(name="x10", legacy_id=3, address=3, divisor=10)
+        body = DeviceProtocolTests._instant_body
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA_DIR=Path(tmp)):
+            self.client.post("/instant/2", data=body(1234, 56, dev_id=3),
+                             content_type="application/octet-stream")
+            with self.assertLogs("flowlink", level="WARNING") as logs:
+                self.client.post("/instant/2", data=body(1, 2, dev_id=99),
+                                 content_type="application/octet-stream")
+        self.assertTrue(any("99" in m and "yo'q" in m for m in logs.output))
+        scaled, unknown = Reading.objects.order_by("id")
+        self.assertEqual((scaled.p1, scaled.p2, scaled.device.name), (123.4, 5.6, "x10"))
+        self.assertEqual((unknown.device, unknown.legacy_device_id, unknown.p1), (None, 99, 0.01))
+
+    def test_dashboard_lists_devices_and_readings(self):
+        with tempfile.TemporaryDirectory() as tmp, override_settings(DATA_DIR=Path(tmp)):
+            self.client.post("/instant/2", data=DeviceProtocolTests._instant_body(6265, 16742),
+                             content_type="application/octet-stream")
+        resp = self.client.get("/__viewer__/")
+        self.assertContains(resp, "9600 8N1")
+        self.assertContains(resp, "<b>62.65</b>", html=False)
+        Device.objects.all().delete()
+        self.assertContains(self.client.get("/__viewer__/"), "Ro'yxat bo'sh")
+
+    def test_database_error_gives_503_not_empty_list(self):
+        from unittest import mock
+        with mock.patch.object(protocol, "active_devices", side_effect=RuntimeError("db")):
+            with self.assertLogs("flowlink", level="ERROR"):
+                resp = self.client.get("/task/dev/count/2")
+        self.assertEqual((resp.status_code, resp.content, resp["Content-Length"]), (503, b"", "0"))
 
 class EnsureSuperuserTests(TestCase):
     def _run(self, **env):

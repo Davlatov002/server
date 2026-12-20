@@ -8,7 +8,7 @@ from django.http import HttpResponse
 from django.shortcuts import render, get_object_or_404
 from django.views.decorators.csrf import csrf_exempt
 
-from .models import RawRequest
+from .models import Device, RawRequest, Reading
 from . import protocol
 
 log = logging.getLogger("flowlink")
@@ -149,7 +149,11 @@ def dashboard(request):
     """Oxirgi so'rovlar ro'yxati."""
     # Xom tanalar (har biri 50 MB gacha) ro'yxat uchun kerak emas.
     requests = RawRequest.objects.defer("body", "response_body")[:200]
-    return render(request, "rtu/dashboard.html", {"requests": requests})
+    return render(request, "rtu/dashboard.html", {
+        "requests": requests,
+        "devices": Device.objects.all(),
+        "readings": Reading.objects.select_related("device")[:20],
+    })
 
 
 @staff_member_required

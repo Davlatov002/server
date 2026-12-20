@@ -131,6 +131,9 @@ def analyze(data: bytes) -> Analysis:
 # --------------------------------------------------------------------------
 # RS-485 dagi qurilmalar ro'yxati (RTU uni GET /task/dev/... orqali oladi).
 #
+# Ro'yxat BAZADA: admin panel -> "RS-485 qurilmalar" (/admin/rtu/device/).
+# Bu yerda qattiq yozilmaydi. Yoqilgan qurilmalar "tartib" bo'yicha beriladi.
+#
 # Firmware'dagi turlar: 1=AutoPilot Pro, 2=AutoPilot, 4/5/6=FloBoss 103/107/407,
 # 255=PS, 1000=soxta (test). OWEN uchun drayver yo'q, lekin 255 (PS) turi
 # oddiy Modbus RTU o'qiydi:
@@ -143,24 +146,14 @@ def analyze(data: bytes) -> Analysis:
 #
 # Ro'yxat o'zgarsa, RTU'ni o'chirib-yoqing: u ro'yxatni faqat ishga tushganda oladi.
 # --------------------------------------------------------------------------
-DEVICES = [
-    {
-        "id": 1,            # serverdagi ID (Instant.LegacyDeviceId bo'lib qaytadi)
-        "type": 255,        # PS = Modbus RTU, func 03, reg 0..5
-        "address": 1,       # ПР200 Modbus slave manzili (ПР200 sozlamasi bilan bir xil!)
-        "address_ex": 0,
-        "group": 0,
-        "group_ex": 0,
-        "baud": 9600,       # ПР200 RS-485 tezligi
-        "databits": 8,
-        "stopbits": 1,      # 1 = One, 2 = Two
-        "parity": 0,        # 0 = None, 1 = Odd, 2 = Even
-        "handshake": 0,
-        "timeout_ms": 1000,
-        "username": "-",    # bo'sh bo'lmasin (firmware null satrda yiqiladi); PS turi ishlatmaydi
-        "password": "-",
-    },
-]
+MAX_DEVICES = 255   # soni 1 baytda yuboriladi
+
+
+def active_devices() -> list:
+    """Kontrollerga beriladigan ro'yxat: bazadagi yoqilgan qurilmalar, tartib bo'yicha."""
+    from .models import Device
+    return [d.as_protocol_dict() for d in Device.objects.filter(enabled=True)[:MAX_DEVICES]]
+
 
 _RE_TIME = re.compile(r"^/task/time/(\d+)/?$")
 _RE_DEV_COUNT = re.compile(r"^/task/dev/count/(\d+)/?$")
@@ -207,13 +200,14 @@ def device_descriptor(d: dict) -> bytes:
 NO_RESPONSE = struct.pack("<f", -1.0)   # RTU qurilmadan javob ololmadi
 
 
-def decode_instant(body: bytes) -> dict:
+def decode_instant(body: bytes, divisor: int = 100) -> dict:
     """
     Rtu.Models.Controllers.Instant (MxSerializer):
       TimestampRtc 7 bayt | Voltage 4 bayt | AC 1 | Fault 1 |
       FirmwareVersion (int32 uzunlik + UTF-16LE) | LegacyDeviceId int32
     Voltage ichida ПР200 ning 2- va 3-registrlari turadi:
       bayt[0..1] = reg2 (LE), bayt[2..3] = reg3 (LE).
+    P1 = reg2 / divisor, P2 = reg3 / divisor (ПР200: 100).
     """
     y, mo, d, h, mi, s = struct.unpack_from("<HBBBBB", body, 0)
     raw = body[7:11]
@@ -233,8 +227,8 @@ def decode_instant(body: bytes) -> dict:
         # RTU ПР200 dan Modbus javobini ololmasa, Voltage = -1.0 (00 00 80 bf), Fault = 1
         # bo'ladi — bu holda reg2/reg3 qiymat emas, P1/P2 bo'sh qoldiriladi.
         "ok": raw != NO_RESPONSE,
-        "p1": reg2 / 100.0 if raw != NO_RESPONSE else None,   # ПР200: reg2 = P1 x 100
-        "p2": reg3 / 100.0 if raw != NO_RESPONSE else None,   # ПР200: reg3 = P2 x 100
+        "p1": reg2 / divisor if raw != NO_RESPONSE else None,   # ПР200: reg2 = P1 x 100
+        "p2": reg3 / divisor if raw != NO_RESPONSE else None,   # ПР200: reg3 = P2 x 100
         "voltage_float": v_float,
         "voltage_float_swapped": v_float_swapped,
         "ac": ac,
@@ -244,27 +238,39 @@ def decode_instant(body: bytes) -> dict:
     }
 
 
-def _save_instant(rec: dict):
+def _save_instant(body: bytes):
+    """O'lchovni ochadi va saqlaydi: bazaga (Reading) va readings.csv ga."""
     import csv
     import logging
     from django.conf import settings
     from django.utils import timezone
+    from .models import Device, Reading
 
     log = logging.getLogger("flowlink")
+    rec = decode_instant(body)
+    device = Device.objects.filter(legacy_id=rec["device_id"]).first()
+    if device is not None and device.divisor != 100:
+        rec = decode_instant(body, device.divisor)
+    name = device.name if device is not None else "?"
     if rec["ok"]:
         log.info(
-            "INSTANT dev=%s P1=%.2f P2=%.2f (reg2=%s reg3=%s float=%r swapped=%r) "
+            "INSTANT dev=%s (%s) P1=%.2f P2=%.2f (reg2=%s reg3=%s float=%r swapped=%r) "
             "AC=%s Fault=%s rtu_time=%s",
-            rec["device_id"], rec["p1"], rec["p2"], rec["reg2"], rec["reg3"],
+            rec["device_id"], name, rec["p1"], rec["p2"], rec["reg2"], rec["reg3"],
             rec["voltage_float"], rec["voltage_float_swapped"], rec["ac"],
             rec["fault"], rec["rtu_time"],
         )
     else:
         log.warning(
-            "INSTANT dev=%s JAVOB YO'Q: RTU qurilmadan Modbus javobini ololmadi (float=-1.0, "
-            "Fault=%s) — manzil, tezlik, 8N1 va A/B simlarini tekshiring. rtu_time=%s",
-            rec["device_id"], rec["fault"], rec["rtu_time"],
+            "INSTANT dev=%s (%s) JAVOB YO'Q: RTU qurilmadan Modbus javobini ololmadi "
+            "(float=-1.0, Fault=%s) — manzil, tezlik, 8N1 va A/B simlarini tekshiring. "
+            "rtu_time=%s",
+            rec["device_id"], name, rec["fault"], rec["rtu_time"],
         )
+    if device is None:
+        log.warning("INSTANT: server ID %s ro'yxatda yo'q (admin -> RS-485 qurilmalar)",
+                    rec["device_id"])
+
     # Saqlanadigan ma'lumotlar papkasi (Docker'da /data volume'i; kod papkasi emas).
     path = settings.DATA_DIR / "readings.csv"
     new = not path.exists()
@@ -278,6 +284,13 @@ def _save_instant(rec: dict):
                     "" if rec["p1"] is None else rec["p1"], "" if rec["p2"] is None else rec["p2"],
                     rec["reg2"], rec["reg3"], rec["voltage_float"],
                     rec["ac"], rec["fault"]])
+
+    Reading.objects.create(
+        rtu_time=rec["rtu_time"][:19], device=device, legacy_device_id=rec["device_id"],
+        ok=rec["ok"], p1=rec["p1"], p2=rec["p2"], reg2=rec["reg2"], reg3=rec["reg3"],
+        ac=rec["ac"], fault=rec["fault"], firmware=rec["firmware"][:64],
+        raw_hex=rec["raw_hex"],
+    )
 
 
 def mx_datetime(dt: _dt.datetime) -> bytes:
@@ -306,14 +319,21 @@ def build_response(request, body: bytes):
     if method == "GET" and _RE_TIME.match(path):
         # Mahalliy vaqt (settings.TIME_ZONE, Asia/Tashkent).
         response_body = mx_datetime(timezone.localtime())
-    elif method == "GET" and _RE_DEV_COUNT.match(path):
-        response_body = bytes([len(DEVICES)])
-    elif method == "GET" and _RE_DEV.match(path):
-        n = int(_RE_DEV.match(path).group(2))   # 1-son ADDR, 2-son tartib raqami
-        if 0 <= n < len(DEVICES):
-            response_body = device_descriptor(DEVICES[n])
-        else:
-            status = 404
+    elif method == "GET" and (_RE_DEV_COUNT.match(path) or _RE_DEV.match(path)):
+        try:
+            devices = active_devices()
+            if _RE_DEV_COUNT.match(path):
+                response_body = bytes([len(devices)])
+            else:
+                n = int(_RE_DEV.match(path).group(2))   # 1-son ADDR, 2-son tartib raqami
+                if 0 <= n < len(devices):
+                    response_body = device_descriptor(devices[n])
+                else:
+                    status = 404
+        except Exception:  # noqa: BLE001 — baza ishlamasa RTU bir soniyadan keyin qayta so'raydi
+            import logging
+            logging.getLogger("flowlink").exception("qurilmalar ro'yxatini berib bo'lmadi")
+            status, response_body = 503, b""
     elif method == "GET" and _RE_TASK.match(path):
         # Vazifa yo'q. 404 xavfsiz: IsOk=False, modem restart bo'lmaydi.
         status = 404
@@ -322,7 +342,7 @@ def build_response(request, body: bytes):
         status = 404
     elif method == "POST" and _RE_INSTANT.match(path) and len(body) >= 21:
         try:
-            _save_instant(decode_instant(body))
+            _save_instant(body)
         except Exception:  # noqa: BLE001 — xom tana baribir saqlanadi
             import logging
             logging.getLogger("flowlink").exception("instant decode xatosi")

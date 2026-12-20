@@ -263,11 +263,25 @@ Testlar: `python manage.py test rtu`
 ---
 
 ## RS-485 qurilmalari (OWEN ПР200)
-`rtu/protocol.py` dagi `DEVICES` ro'yxati RTU'ga qaysi qurilmani so'rashni aytadi
-(`GET /task/dev/count/2`, `GET /task/dev/2/0` — 30 baytli tavsif; yo'lda ADDR oldin, tartib raqami keyin;
-login/parol bo'sh bo'lmasin — firmware `Device.FromBytes` null satrda yiqiladi). ПР200 `type: 255` (PS)
-sifatida beriladi: RTU Modbus RTU funksiya 03 bilan holding registr 0..5 ni o'qiydi va
-har 10 daqiqada `POST /instant/2` yuboradi.
+Kontroller RS-485 ga nima ulanganini o'zi aniqlamaydi: ro'yxatni **faqat serverdan**, har
+yoqilganda oladi (`GET /task/dev/count/2`, keyin `GET /task/dev/2/0`, `/task/dev/2/1` …).
+Ro'yxat bazada saqlanadi va **admin panelda yoziladi**:
+
+- `/admin/rtu/device/` (yoki `/__viewer__/` dagi **"+ qo'shish" / "tahrirlash"** tugmalari).
+- Har bir qurilmada: turi (ПР200 uchun **255 — PS**), Modbus manzili, tezlik,
+  ma'lumot bitlari / juftlik / stop bit, javob kutish vaqti (ms), server ID va bo'luvchi
+  (P = registr / bo'luvchi; ПР200: 100). Bir liniyada bir nechta qurilma bo'lsa, har birini
+  o'z manzili bilan alohida qo'shing.
+- Admin noto'g'ri qiymatni saqlatmaydi: manzil 1..247 dan tashqarida, AddressEx = 33,
+  bo'sh login/parol (firmware `Device.FromBytes` null satrda yiqiladi).
+- Qurilma sahifasining pastida kontrollerga ketadigan javob baytlari (hex) ko'rinadi.
+- Birinchi migratsiya hozirgi ПР200 ni qo'shadi (ID 1, manzil 1, 9600 8N1, 1000 ms).
+
+**O'zgarish qanday kuchga kiradi:** ro'yxatni saqlang va kontrollerni **o'chirib-yoqing**.
+Keyin viewer'da `GET /task/dev/count/2`, `GET /task/dev/2/0` ko'rinadi, taxminan bir daqiqadan
+so'ng `POST /instant/2` keladi. Ro'yxat bo'sh bo'lsa, kontroller ishlaydi, lekin hech qaysi
+qurilmani so'roq qilmaydi. Baza javob bermasa, server `503` qaytaradi va kontroller ro'yxatni
+qayta so'raydi.
 
 ПР200 da (OWEN Logic) RS-485: **Modbus RTU Slave**, manzil **1**, **9600 8N1**; registrlar:
 
@@ -277,10 +291,10 @@ har 10 daqiqada `POST /instant/2` yuboradi.
 | 3 | P2 × 100 (butun son, 16 bit) |
 | 0, 1, 4, 5 | 0 |
 
-Kelgan qiymatlar: logda `INSTANT dev=1 P1=.. P2=..` qatori (`bash flowlink.sh logs app`) va
+Kelgan qiymatlar: `/__viewer__/` dagi **"Oxirgi o'lchovlar"** jadvali va `/admin/rtu/reading/`;
+logda `INSTANT dev=1 (ПР200) P1=.. P2=..` qatori (`bash flowlink.sh logs app`) va
 `/data/readings.csv` (ko'rish: `docker exec flowlink-app-1 cat /data/readings.csv`; zaxiraga
-ham kiradi). Manzil/tezlik boshqacha bo'lsa, `DEVICES` ni o'zgartirib `bash flowlink.sh up`,
-keyin RTU'ni o'chirib-yoqing (ro'yxatni faqat ishga tushganda oladi).
+ham kiradi).
 
 ## Protokolni ochish (keyingi qadam)
 Bu server **birinchi qadam**: qurilma nima yuborishini ko'rsatadi. Qurilma
@@ -308,9 +322,9 @@ manage.py
 flowlink_server/settings.py     # sozlamalar (.env dan o'qiydi)
 flowlink_server/urls.py         # catch-all marshrutlash
 rtu/views.py                    # capture + dashboard + yuklab olish + health
-rtu/models.py                   # RawRequest modeli
+rtu/models.py                   # RawRequest, Device (RS-485 ro'yxati), Reading (P1/P2)
 rtu/protocol.py                 # tahlil (hex/matn/timestamp) + javob
-rtu/admin.py                    # admin ko'rinish
+rtu/admin.py                    # admin: so'rovlar, qurilmalar ro'yxati, o'lchovlar
 rtu/management/commands/ensure_superuser.py  # admin'ni .env dan avtomatik yaratish
 rtu/tests.py                    # testlar
 rtu/templates/rtu/*.html        # dashboard va detail sahifalar

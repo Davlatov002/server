@@ -1,7 +1,7 @@
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.utils.html import format_html
 
-from .models import RawRequest
+from .models import Device, RawRequest, Reading
 from . import protocol
 
 
@@ -57,3 +57,79 @@ class RawRequestAdmin(admin.ModelAdmin):
         runs = protocol.ascii_runs(obj.body_bytes[: protocol.STRINGS_SCAN_LIMIT])
         text = "\n".join(f"@{off}: {s}" for off, s in runs) or "(yo'q)"
         return format_html("<pre style='font-size:12px'>{}</pre>", text)
+
+
+REBOOT_HINT = ("Ro'yxat saqlandi. Kontroller uni faqat yoqilganda oladi: o'chirib-yoqing, "
+               "keyin viewer'da GET /task/dev/count/... va GET /task/dev/... so'rovlari ko'rinadi.")
+
+
+def _reboot_hint(model_admin, request):
+    # Bir nechta qator birdan saqlansa ham xabar bir marta chiqsin.
+    if not getattr(request, "_flowlink_reboot_hint", False):
+        request._flowlink_reboot_hint = True
+        model_admin.message_user(request, REBOOT_HINT, messages.WARNING)
+
+
+@admin.register(Device)
+class DeviceAdmin(admin.ModelAdmin):
+    list_display = ("name", "enabled", "position", "legacy_id", "type", "address",
+                    "serial_summary", "timeout_ms", "divisor", "last_reading")
+    list_display_links = ("name",)
+    list_editable = ("enabled", "position")
+    readonly_fields = ("descriptor_view",)
+    fieldsets = (
+        (None, {"fields": ("name", "enabled", "position", "legacy_id")}),
+        ("RS-485 / Modbus (ПР200 dagi sozlamalar bilan bir xil bo'lsin)", {
+            "fields": ("type", "address", "baud", "databits", "parity", "stopbits",
+                       "timeout_ms", "divisor"),
+        }),
+        ("Qo'shimcha (odatda o'zgartirilmaydi)", {
+            "classes": ("collapse",),
+            "fields": ("address_ex", "group", "group_ex", "handshake", "username", "password"),
+        }),
+        ("Kontrollerga yuboriladigan javob", {"fields": ("descriptor_view",)}),
+    )
+
+    @admin.display(description="port")
+    def serial_summary(self, obj):
+        return obj.serial_summary
+
+    @admin.display(description="oxirgi o'lchov")
+    def last_reading(self, obj):
+        r = obj.readings.first()
+        return str(r) if r else "—"
+
+    @admin.display(description="GET /task/dev/{ADDR}/{n} tanasi (hex)")
+    def descriptor_view(self, obj):
+        if obj.pk is None:
+            return "Saqlangandan keyin ko'rinadi."
+        data = protocol.device_descriptor(obj.as_protocol_dict())
+        return format_html("<pre style='font-size:12px'>{} bayt\n{}</pre>",
+                           len(data), protocol.hexdump(data))
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        _reboot_hint(self, request)
+
+    def delete_model(self, request, obj):
+        super().delete_model(request, obj)
+        _reboot_hint(self, request)
+
+    def delete_queryset(self, request, queryset):
+        super().delete_queryset(request, queryset)
+        _reboot_hint(self, request)
+
+
+@admin.register(Reading)
+class ReadingAdmin(admin.ModelAdmin):
+    list_display = ("received_at", "device", "legacy_device_id", "ok", "p1", "p2",
+                    "reg2", "reg3", "fault", "rtu_time")
+    list_filter = ("ok", "device", "received_at")
+    date_hierarchy = "received_at"
+
+    def has_add_permission(self, request):
+        # O'lchovlar faqat kontrollerdan keladi.
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
